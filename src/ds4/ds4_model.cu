@@ -9548,12 +9548,12 @@ struct Model::Impl {
                 one = false;
                 why = "off (v1.1.27's path: DS4_STREAM=0, nothing streams)";
             } else if (std::getenv("DS4_STREAM_FORCE") == nullptr && !lf.empty() &&
-                       pcie::cal_get(lf, lane_dev_key(0) + " | lane") == "off") {
+                       pcie::cal_get(lf, lane_scope_key(0) + " | lane") == "off") {
                 one = false;
                 why = "off (v1.1.27's path: this GPU's PCIe lane streamed nothing at an earlier start - lane-times.txt "
                       "in the pack; delete it to measure again)";
             } else if (std::getenv("DS4_STREAM_FORCE") == nullptr && !lf.empty() &&
-                       pcie::cal_get(lf, lane_dev_key(0) + " | one") == "off") {
+                       pcie::cal_get(lf, lane_scope_key(0) + " | one") == "off") {
                 one = false;   // (#920: one_gpu_plan's verdict at an earlier start - see there)
                 why = "off (v1.1.27's path: at an earlier start this GPU's CPU lane was faster for every expert in RAM - "
                       "lane-times.txt in the pack; delete it to measure again)";
@@ -9640,7 +9640,7 @@ struct Model::Impl {
             std::fill(zc_slot.begin(), zc_slot.end(), 0);
             ln_zc = false;
         }
-        if (cold_only && ln_force.empty() && !ln_zc_all_live) lane_put(lane_dev_key(0) + " | one", "off");
+        if (cold_only && ln_force.empty() && !ln_zc_all_live) lane_put(lane_scope_key(0) + " | one", "off");
         if (pk.gguf && cold_only)
             std::fprintf(stderr, "ds4: the one-GPU decode path: off - this GPU's CPU lane is faster for every expert in "
                                  "RAM (the PCIe lane splits only picks read from the disk, without it); v1.1.27's path%s - "
@@ -16974,6 +16974,19 @@ struct Model::Impl {
         return std::string(MAYA_VERSION) + " " + __DATE__ + " " + __TIME__ + " | " + o.pack + " | " + bus + " " +
                prop.name;
     }
+    // Scope cached "lane" / "one" verdicts by runtime mode (threads, RAM store / pinned store) so an
+    // uncached or differently configured run cannot poison subsequent decode sessions.
+    std::string lane_scope_key(int di) const {
+        std::string k = lane_dev_key(di);
+        if (o.cpu_threads > 0) k += " | t" + std::to_string(o.cpu_threads);
+        if (o.ssd_cache_gb != 0.0) {
+            k += " | store";
+            if (store_env("DS4_STORE_PIN", 1.0) != 0 &&
+                (std::getenv("DS4_STREAM_ZC") == nullptr || std::atoi(std::getenv("DS4_STREAM_ZC")) != 0))
+                k += "_pin";
+        }
+        return k;
+    }
     void lane_put(const std::string& key, const std::string& vals) {
         if (!ln_file.empty())
             pcie::cal_put(ln_file, key, vals,
@@ -17009,7 +17022,7 @@ struct Model::Impl {
             const double room = std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
             if (exp_b <= room) continue;   // (every expert of its layers fits)
             if (ln_force.empty() &&
-                pcie::baseline_lane_off(ln_force, pcie::cal_get(ln_file, lane_dev_key((int) di) + " | lane"))) continue;
+                pcie::baseline_lane_off(ln_force, pcie::cal_get(ln_file, lane_scope_key((int) di) + " | lane"))) continue;
             void* v = nullptr;
             if (cudaMalloc(&v, (size_t) D.slots * stride) != cudaSuccess) {   // (none: this GPU's CPU lane alone)
                 cudaGetLastError();
@@ -17439,7 +17452,7 @@ struct Model::Impl {
         bool off = true;   // (every class of its GPU off: the next start takes no slots there)
         for (const LaneCls& K : ln_cls)
             if (K.dev == C.dev && K.stream && pcie::verdicts_allow(K.ab[0].verdict, K.ab[1].verdict, K.cold)) off = false;
-        if (off && !ln_zc_all_live) lane_put(lane_dev_key(C.dev) + " | lane", "off");
+        if (off && !ln_zc_all_live) lane_put(lane_scope_key(C.dev) + " | lane", "off");
     }
 
     // decode's check over whole decode steps (#329): lane_ab times one layer's lanes, where the split wins - and the
@@ -17506,7 +17519,7 @@ struct Model::Impl {
             for (const LaneCls& C : ln_cls)
                 if (C.stream && std::find(seen.begin(), seen.end(), C.dev) == seen.end()) {
                     seen.push_back(C.dev);
-                    if (!ln_zc_all_live) lane_put(lane_dev_key(C.dev) + " | lane", "off");
+                    if (!ln_zc_all_live) lane_put(lane_scope_key(C.dev) + " | lane", "off");
                 }
         }
     }
@@ -17915,6 +17928,9 @@ struct Model::Impl {
         // the layers that stream; the GPUs none of whose layers do give their slots back (and the times file says so).
         // (DS4_STREAM=2, tests: the slots kept, nothing streams - the CPU lane alone with the experts' placement of a
         // start that streams, the baseline a streaming run's answers compare with bit for bit)
+        std::vector<char> dev_timed_ok(ln_dev.size(), 0);
+        for (const LaneCls& C : ln_cls)
+            if (C.cost.ok() && (size_t) C.dev < dev_timed_ok.size()) dev_timed_ok[(size_t) C.dev] = 1;
         for (const Layer& l : L) {
             const int ci = cls_of[(size_t) l.il];
             if (ci < 0 || !ln_cls[(size_t) ci].cost.ok() || hold) continue;
@@ -17929,7 +17945,8 @@ struct Model::Impl {
         for (size_t di = 0; di < ln_dev.size(); ++di) {
             LaneDev& D = ln_dev[di];
             if (D.vram == nullptr || hold) continue;
-            if (ln_force.empty() && !ln_zc_all_live) lane_put(lane_dev_key((int) di) + " | lane", D.on ? "on" : "off");
+            if (ln_force.empty() && !ln_zc_all_live && (D.on || dev_timed_ok[di]))
+                lane_put(lane_scope_key((int) di) + " | lane", D.on ? "on" : "off");
             if (!D.on || D.direct) lane_free((int) di);
             n_on += D.on;
         }
