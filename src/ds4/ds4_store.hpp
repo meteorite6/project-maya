@@ -173,6 +173,11 @@ public:
     }
 
     size_t slot_bytes() const { return slot_bytes_; }
+    void set_buf_fds(const std::vector<os::fd_t>& buf) {
+        std::lock_guard<std::mutex> lk(mu_);
+        files_.buf = buf;
+        reopen_gen_.fetch_add(1, std::memory_order_release);
+    }
     size_t slots_max() const { return nmax_; }
     size_t slots_now() const {   // (allocated)
         std::lock_guard<std::mutex> lk(mu_);
@@ -758,6 +763,7 @@ private:
     void reader() {
         std::vector<os::fd_t> own;   // (unbuffered: this reader's own handles, opened as first needed)
         std::vector<char> tried;
+        uint32_t my_gen = 0;
         for (;;) {
             Job j;
             {
@@ -767,6 +773,13 @@ private:
                 std::deque<Job>& q = !demand_q_.empty() ? demand_q_ : guess_q_;
                 j = q.front();
                 q.pop_front();
+            }
+            const uint32_t g = reopen_gen_.load(std::memory_order_acquire);
+            if (g != my_gen) {
+                for (os::fd_t f : own) os::close_fd(f);
+                own.clear();
+                tried.clear();
+                my_gen = g;
             }
             if (cfg_.before_read) cfg_.before_read(ReadNote{j.layer, j.e, j.r, j.guess, j.dst, j.off, j.len});
             const bool ok = read(j, own, tried);
@@ -800,6 +813,7 @@ private:
     std::condition_variable done_cv_;
     uint64_t done_ = 0;
     std::unique_ptr<std::atomic<bool>[]> no_direct_;   // [file]: unbuffered reads fail there
+    std::atomic<uint32_t> reopen_gen_{0};
     std::vector<std::thread> th_;
     std::mutex w_mu_;   // (watch_every's thread)
     std::condition_variable w_cv_;
