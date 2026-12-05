@@ -549,13 +549,63 @@ struct Pack {
         auto it = t.find(n);
         return it == t.end() ? nullptr : &it->second;
     }
+    bool direct_reads = false;   // (after drop_views: unbuffered reads so Windows never re-enters cached slow path)
     bool read_at(int file, uint64_t off, uint64_t n, void* dst) const {   // (any thread; side by side where pfds is)
+#if defined(_WIN32)
+        if (direct_reads && (size_t) file < files.size()) {
+            struct WinUnbuf {
+                std::vector<os::fd_t> h;
+                std::vector<std::string> paths;
+                std::vector<uint8_t> bounce;
+                ~WinUnbuf() { for (os::fd_t f : h) os::close_fd(f); }
+            };
+            static thread_local WinUnbuf wu;
+            const std::string p = model_dir + "/" + files[(size_t) file];
+            if (wu.h.size() <= (size_t) file) {
+                wu.h.resize((size_t) file + 1, os::kBadFd);
+                wu.paths.resize((size_t) file + 1);
+            }
+            if (wu.h[(size_t) file] == os::kBadFd || wu.paths[(size_t) file] != p) {
+                if (wu.h[(size_t) file] != os::kBadFd) os::close_fd(wu.h[(size_t) file]);
+                wu.h[(size_t) file] = os::open_unbuffered(p);
+                wu.paths[(size_t) file] = p;
+            }
+            if (wu.h[(size_t) file] != os::kBadFd) {
+                const uint64_t span = os::direct_span(off, n);
+                if (wu.bounce.size() < span + 2 * os::kDirectAlign) wu.bounce.resize((size_t) span + 2 * os::kDirectAlign);
+                uint8_t* bp = (uint8_t*) (((uintptr_t) wu.bounce.data() + os::kDirectAlign - 1) & ~(uintptr_t) (os::kDirectAlign - 1));
+                if (os::pread_unbuffered(wu.h[(size_t) file], bp, n, off)) {
+                    std::memcpy(dst, bp + off % os::kDirectAlign, (size_t) n);
+                    return true;
+                }
+            }
+        }
+#endif
         if ((size_t) file < pfds.size() && pfds[(size_t) file] != os::kBadFd)
             return os::pread_par(pfds[(size_t) file], dst, n, off);
         return os::pread_full(fds[(size_t) file], dst, n, off);
     }
     bool read(const Tensor& x, void* dst) const { return read_at(x.file, x.off, x.bytes, dst); }
-    const uint8_t* at(int file, uint64_t off) const { return maps[(size_t) file].first + off; }   // (gguf: mapped)
+    const uint8_t* at(int file, uint64_t off) const {
+        return (size_t) file < maps.size() && maps[(size_t) file].first != nullptr ? maps[(size_t) file].first + off : nullptr;
+    }
+    void drop_views() {
+        for (auto& m : maps)
+            if (m.first != nullptr) {
+                os::unmap(m.first, m.second);
+                m = {nullptr, 0};
+            }
+        for (size_t i = 0; i < fds.size(); ++i) {
+            const std::string path = model_dir + "/" + files[i];
+            os::close_fd(fds[i]);
+            fds[i] = os::open_ro(path);
+            if (i < pfds.size()) {
+                os::close_fd(pfds[i]);
+                pfds[i] = os::open_par(path);
+            }
+        }
+        direct_reads = true;
+    }
 };
 
 // ------------------------------------------------------------------ geometry
@@ -1934,9 +1984,11 @@ struct Model::Impl {
         const char* v = std::getenv("MAYA_DS4_DISK_SKIP_FROM");
         return v != nullptr ? std::max(0, std::atoi(v)) : 0;
     }();
+    bool views = true;   // false: file views dropped after load (Windows DS4_NO_VIEW=1)
     bool in_ram(const Layer& l, int e) const {   // (DISK_SKIP_W) expert e's pages in RAM now
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0) return true;
         if (store && store->has(l.il, e)) return true;
+        if (!views) return false;
         if (l.lay.fmt == gg::kFmtMXFP4) {
             for (int r = 0; r < 3; ++r)
                 if (!os::in_ram(mx_mat(l, e, r), mx_part_bytes(l, r))) return false;
@@ -5423,6 +5475,21 @@ struct Model::Impl {
             calibrate_paths();
         lane_setup();
         one_gpu_plan();   // (#496: the one-GPU path kept only where something streams)
+#if defined(_WIN32)
+        if (store && pk.gguf && store_env("DS4_NO_VIEW", 1.0) != 0) {
+            bool all_mtp_res = true;
+            for (const Layer& l : L)
+                if (l.mtp)
+                    for (int e = 0; e < l.n_exp; ++e)
+                        if (file_read(l, e)) all_mtp_res = false;
+            if (all_mtp_res) {
+                pk.drop_views();
+                store->set_buf_fds(pk.pfds);
+                views = false;
+                std::fprintf(stderr, "ds4: no view of the model's files after the load: unbuffered reads at the drive's rate\n");
+            }
+        }
+#endif
         if (o.verbose) std::fprintf(stderr, "ds4: loaded in %.1f s\n%s", (now_ms() - t0) / 1000.0, describe().c_str());
         reset();
         blas_warm_start();
@@ -11693,7 +11760,7 @@ struct Model::Impl {
         const bool band_q = FFh % 32 == 0;   // (each job's rows whole blocks of h)
         const float lim = g.lim;
         static_assert(kc::kExl3CpuMaxN <= gg::kMxCpuMaxN, "a CPU-lane entry's tokens in one call");
-        {   // the experts read from the files (not in the RAM tier) that are not resident: all their pages asked for at
+        if (views) {   // the experts read from the files (not in the RAM tier) that are not resident: all their pages asked for at
             // once, so the SSD reads them with large requests side by side while the first entries compute
             // (os::prefetch_cold: the resident ones are left alone - the hint walks every page of a range, which cost
             // more than computing a warm expert, 0.34 ms a 6.3 MB matrix on Windows)
@@ -11812,7 +11879,7 @@ struct Model::Impl {
         const int GB = (FFh + RB - 1) / RB, DB = (Eh + RB - 1) / RB, ne = (int) ents.size();
         const int tg = gg::expert_type(l.lay, 0), td = gg::expert_type(l.lay, 2);
         const float lim = g.lim;
-        {   // (os::prefetch_cold, as cpu_experts_iq)
+        if (views) {   // (os::prefetch_cold, as cpu_experts_iq)
             std::vector<std::pair<const void*, size_t>> want;
             for (const Ent& en : ents)
                 if ((l.ram.empty() || l.ram[(size_t) en.e] < 0) && en.src[0] == nullptr)
@@ -11930,7 +11997,7 @@ struct Model::Impl {
             std::abort();
         }
         const float lim = g.lim;
-        {   // (os::prefetch_cold, as above: the resident ones are left alone - on Windows the hint walks every page of a
+        if (views) {   // (os::prefetch_cold, as above: the resident ones are left alone - on Windows the hint walks every page of a
             // range, ~0.13 ms an IQ2_XXS expert, on the lane's critical path before the first entry computes.
             // DS4_IQ_PF_ALL=1: every range, as before)
             std::vector<std::pair<const void*, size_t>> want;
@@ -12017,7 +12084,7 @@ struct Model::Impl {
             std::abort();
         }
         const float lim = g.lim;
-        {   // (os::prefetch_cold, as above)
+        if (views) {   // (os::prefetch_cold, as above)
             std::vector<std::pair<const void*, size_t>> want;
             for (const Ent& en : ents)
                 if ((l.ram.empty() || l.ram[(size_t) en.e] < 0) && en.src[0] == nullptr)   // (not the store's)
@@ -17027,6 +17094,7 @@ struct Model::Impl {
     bool lane_warm(const Layer& l, int e) const {
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0) return true;
         if (store && store->has(l.il, e)) return true;
+        if (!views) return false;
         return os::resident_sampled(mx_mat(l, e, 0), mx_part_bytes(l, 0), 1) &&
                os::resident_sampled(mx_mat(l, e, 2), mx_part_bytes(l, 2), 1);
     }
@@ -20725,8 +20793,8 @@ struct Model::Impl {
             const int step = std::max(1, nc / 32);
             for (int e = 0; e < l.n_exp; ++e) {
                 if (l.slot[(size_t) e] >= 0 || seen++ % step != 0) continue;
-                bool r = !l.ram.empty() && l.ram[(size_t) e] >= 0;
-                if (!r) {
+                bool r = (!l.ram.empty() && l.ram[(size_t) e] >= 0) || (store && store->has(l.il, e));
+                if (!r && views) {
                     r = true;
                     for (int p = 0; p < 3 && r; ++p) r = os::resident_sampled(mx_mat(l, e, p), mx_part_bytes(l, p), 2);
                 }
@@ -21644,7 +21712,7 @@ struct Model::Impl {
             size_t n_read = 0, n_cached = 0;
             std::vector<std::pair<const void*, size_t>> r(3);
             for (const auto& x : w) {
-                if (warm_stop.load(std::memory_order_relaxed) || done >= budget) break;
+                if (!views || warm_stop.load(std::memory_order_relaxed) || done >= budget) break;
                 const Layer& l = L[(size_t) x.first];
                 bool cached = true;
                 for (int q = 0; q < 3; ++q) {
