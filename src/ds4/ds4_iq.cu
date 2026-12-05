@@ -1446,8 +1446,25 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
 //  most 1024 wide): the rows' sub-blocks decoded first and each column's activations loaded beside its dots, not all
 //  the columns' at once - Q6_K 3 blocks an SM with it (attn_output 16384 -> 3072, 5 columns 110 -> 94 us; attn_q_b
 //  1024 -> 16384 51 -> 43 us; Q8_0 8192 -> 3072, 8 columns 83 -> 72 us).  3072-wide rows of 5-6 columns: as before)
+template <int T, int MF = -1>
+__device__ __forceinline__ float sub_dot_pre(const Sub& s, const int4& xa, const int4& xb, float sl_f, float sh_f) {
+    int lo = __dp4a(s.q[0], xa.x, 0);
+    lo = __dp4a(s.q[1], xa.y, lo);
+    lo = __dp4a(s.q[2], xa.z, lo);
+    lo = __dp4a(s.q[3], xa.w, lo);
+    int hi = __dp4a(s.q[4], xb.x, 0);
+    hi = __dp4a(s.q[5], xb.y, hi);
+    hi = __dp4a(s.q[6], xb.z, hi);
+    hi = __dp4a(s.q[7], xb.w, hi);
+    float v = fmul_no_fma(s.d, (float) (s.s0 * lo + s.s1 * hi));
+    if constexpr (Ty<T>::MIN) {
+        v = fsub_no_fma(v, fadd_no_fma(fmul_no_fma(s.m0, sl_f), fmul_no_fma(s.m1, sh_f)));
+    }
+    return v;
+}
+
 template <int T, int NC, int R, bool WIDE = false, bool HOLD = (NC >= 8)>
-__global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? 3 : 1) mv_rows_kernel(const Jobs J) {
+__global__ void __launch_bounds__(kThreads, (T == kQ6_K || T == kQ5_K) && (NC <= 4 || HOLD) ? 3 : 1) mv_rows_kernel(const Jobs J) {
     pdl_wait();
     pdl_trigger();
     const MvJob& b = J.j[blockIdx.y];
@@ -1461,8 +1478,6 @@ __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? 3 
 #pragma unroll
         for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
     if constexpr (HOLD) {
-    // (the R rows' sub-blocks decoded first, then each column's activations loaded and dotted with them - R Subs held,
-    //  not NC columns' activations: fewer registers.  Each acc[r][c] still takes one fmaf a sub-block: the same bits)
     for (int kb = lane; kb < nsb; kb += 32) {
         Sub sr[R];
 #pragma unroll
@@ -1478,15 +1493,31 @@ __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? 3 
                 const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
                 const int4 xa = xp[0], xb = xp[1];
                 const float xd = b.xd[(size_t) c * nsb + kb];
+                float sl_f = 0.0f, sh_f = 0.0f;
+                if constexpr (Ty<T>::MIN) {
+                    int sl = __dp4a(0x01010101, xa.x, 0);
+                    sl = __dp4a(0x01010101, xa.y, sl);
+                    sl = __dp4a(0x01010101, xa.z, sl);
+                    sl = __dp4a(0x01010101, xa.w, sl);
+                    int sh = __dp4a(0x01010101, xb.x, 0);
+                    sh = __dp4a(0x01010101, xb.y, sh);
+                    sh = __dp4a(0x01010101, xb.z, sh);
+                    sh = __dp4a(0x01010101, xb.w, sh);
+                    sl_f = (float) sl;
+                    sh_f = (float) sh;
+                }
 #pragma unroll
                 for (int r = 0; r < R; ++r)
-                    if (r < nr) acc[r][c] = fmaf(xd, sub_dot<T, kMinMV>(sr[r], xa, xb), acc[r][c]);
+                    if (r < nr) {
+                        if constexpr (Ty<T>::MIN && kMinMV < 0) acc[r][c] = fmaf(xd, sub_dot_pre<T, kMinMV>(sr[r], xa, xb, sl_f, sh_f), acc[r][c]);
+                        else acc[r][c] = fmaf(xd, sub_dot<T, kMinMV>(sr[r], xa, xb), acc[r][c]);
+                    }
             }
     }
     } else {
     for (int kb = lane; kb < nsb; kb += 32) {
         int4 xa[NC], xb[NC];
-        float xd[NC];
+        float xd[NC], sl_f[NC], sh_f[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (c < b.ncol) {
@@ -1494,6 +1525,18 @@ __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? 3 
                 xa[c] = xp[0];
                 xb[c] = xp[1];
                 xd[c] = b.xd[(size_t) c * nsb + kb];
+                if constexpr (Ty<T>::MIN && kMinMV < 0) {
+                    int sl = __dp4a(0x01010101, xa[c].x, 0);
+                    sl = __dp4a(0x01010101, xa[c].y, sl);
+                    sl = __dp4a(0x01010101, xa[c].z, sl);
+                    sl = __dp4a(0x01010101, xa[c].w, sl);
+                    int sh = __dp4a(0x01010101, xb[c].x, 0);
+                    sh = __dp4a(0x01010101, xb[c].y, sh);
+                    sh = __dp4a(0x01010101, xb[c].z, sh);
+                    sh = __dp4a(0x01010101, xb[c].w, sh);
+                    sl_f[c] = (float) sl;
+                    sh_f[c] = (float) sh;
+                }
             }
 #pragma unroll
         for (int r = 0; r < R; ++r)
@@ -1504,7 +1547,10 @@ __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? 3 
                 else decode<T>(w, kb, nullptr, s);
 #pragma unroll
                 for (int c = 0; c < NC; ++c)
-                    if (c < b.ncol) acc[r][c] = fmaf(xd[c], sub_dot<T, kMinMV>(s, xa[c], xb[c]), acc[r][c]);
+                    if (c < b.ncol) {
+                        if constexpr (Ty<T>::MIN && kMinMV < 0) acc[r][c] = fmaf(xd[c], sub_dot_pre<T, kMinMV>(s, xa[c], xb[c], sl_f[c], sh_f[c]), acc[r][c]);
+                        else acc[r][c] = fmaf(xd[c], sub_dot<T, kMinMV>(s, xa[c], xb[c]), acc[r][c]);
+                    }
             }
     }
     }
@@ -2450,16 +2496,16 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             if (max_k > 2048 && max_k <= 3072 && mv_reg_launch<3>(J, nj, max_c, s)) return;
         }
 #endif
-    if constexpr (T == kQ6_K || T == kQ8_0) {   // (R rows a warp: mv_rows_kernel - mv_kernel's columns, sums and order)
-        const int R = rows_a_warp(max_n, max_c, T == kQ6_K);
+    if constexpr (T == kQ5_K || T == kQ6_K || T == kQ8_0) {   // (R rows a warp: mv_rows_kernel - mv_kernel's columns, sums and order)
+        const int R = rows_a_warp(max_n, max_c, T == kQ6_K || T == kQ5_K);
         const bool wd = T == kQ8_0 && wide;
         bool hold56 = !(std::getenv("MAYA_IQ_MV_HOLD") && std::getenv("MAYA_IQ_MV_HOLD")[0] == '0');
         for (int i = 0; hold56 && i < nj; ++i) hold56 = J.j[i].k > 4096 || J.j[i].k <= 1024;
 #define MR_(NC)                                                                                                         \
     {                                                                                                                   \
         const dim3 g2((unsigned) ((max_n + kWarps * R - 1) / (kWarps * R)), (unsigned) nj);                             \
-        if (R == 2 && T == kQ6_K && (NC == 5 || NC == 6) && hold56) {                                                 \
-            pdl_launch(mv_rows_kernel<T, NC, 2, false, true>, g2, kThreads, 0, s, J);                                  \
+        if (R == 2 && (T == kQ6_K || T == kQ5_K) && (NC == 5 || NC == 6) && hold56) {                                   \
+            pdl_launch(mv_rows_kernel<T, NC, 2, false, true>, g2, kThreads, 0, s, J);                                   \
             return;                                                                                                     \
         }                                                                                                               \
         if (R == 4) {                                                                                                   \
