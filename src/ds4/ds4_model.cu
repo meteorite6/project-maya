@@ -2010,6 +2010,7 @@ struct Model::Impl {
     // between requests (the serve loop, the CLI's prompt): the switch back on, when the page cache lost most of what
     // the last answer left in it
     void begin_request() {
+        store_drain();
         late_check(false);   // (#1026: what the requests before allocated after the plan - their restore points ...)
         if (!disk_skip_auto) return;
         SkipAuto& a = sk_auto;
@@ -8935,9 +8936,23 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: RAM store: %.1f GB CUDA-pinned across %zu size classes: streamed experts pulled in place\n",
                          (double) store->pinned_bytes() / 1e9, store->num_classes());
         }
+        // (from here on the store never pins / unpins on its own threads: a cudaHostUnregister from the watch thread,
+        //  under the store's lock, waited for the GPU while a lane kernel spun on the CPU lane, which waited for that
+        //  lock - decode stopped until the watchdog; the work waits for store_drain between requests)
+        store->set_runtime_mode();
         store->watch_every(1000);
         store_stats();
         return true;
+    }
+    // between requests (begin_request): the store's deferred pins and unpins, with every device's stream drained
+    void store_drain() {
+        if (!store || !store->gpu_work_pending()) return;
+        int cur = 0;
+        if (cudaGetDevice(&cur) != cudaSuccess) (void) cudaGetLastError();
+        for (Dev& d : devs)
+            if (cudaSetDevice(d.id) != cudaSuccess || cudaStreamSynchronize(d.st) != cudaSuccess) (void) cudaGetLastError();
+        store->drain_gpu_work();
+        cudaSetDevice(cur);
     }
     // a GGUF's CPU-lane experts copied into RAM (copy_mode), decided once VRAM's are in - on a unified-memory APU the GPU
     // has taken its share of the RAM by then, so the copies only get what it leaves.  `hot`: the CPU lane's experts, the
@@ -9514,6 +9529,10 @@ struct Model::Impl {
                 cudaGetLastError();
             }
             std::fill(zc_slot.begin(), zc_slot.end(), 0);
+            if (!streams && store && store->pinned()) {   // (no layer streams: nothing pulls the store's slots either)
+                gb += (double) store->pinned_bytes() / 1e9;
+                store->unpin_all();
+            }
             ln_zc = false;
         }
         if (cold_only && ln_force.empty() && !ln_zc_all_live) lane_put(lane_dev_key(0) + " | one", "off");

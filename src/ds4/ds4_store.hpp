@@ -123,6 +123,11 @@ public:
         }
         q_cv_.notify_all();
         for (std::thread& t : th_) t.join();   // (a read under way ends first: it writes into a chunk)
+        for (const Chunk& c : retired_pinned_) {
+            if (c.dev_ptr != nullptr && cfg_.unmap_chunk) cfg_.unmap_chunk(c.ptr);
+            os::anon_free(c.ptr, c.bytes);
+        }
+        retired_pinned_.clear();
         for (const SClass& sc : classes_) {
             for (const Chunk& c : sc.chunks) {
                 if (c.dev_ptr != nullptr && cfg_.unmap_chunk) cfg_.unmap_chunk(c.ptr);
@@ -264,6 +269,113 @@ public:
     size_t num_classes() const { return classes_.size(); }
     bool pinned() const { return pinned_bytes_.load(std::memory_order_relaxed) > 0; }
     size_t pinned_bytes() const { return pinned_bytes_.load(std::memory_order_relaxed); }
+    /// Switch to runtime mode after startup preload: never invoke CUDA pin/unpin callbacks while holding mu_ or from
+    /// background/service threads (where cudaHostUnregister would deadlock with GPU spin-wait kernels).
+    void set_runtime_mode() {
+        std::lock_guard<std::mutex> lk(mu_);
+        runtime_mode_ = true;
+    }
+    /// Unpin every pinned chunk immediately (only call when the GPU is idle, e.g. load-time lane teardown).
+    void unpin_all() {
+        std::vector<uint8_t*> ptrs;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pin_ok_ = false;
+            pending_pin_n_.store(0, std::memory_order_release);
+            for (SClass& sc : classes_) {
+                for (Chunk& ch : sc.chunks) {
+                    if (ch.dev_ptr != nullptr) {
+                        ptrs.push_back(ch.ptr);
+                        ch.dev_ptr = nullptr;
+                    }
+                }
+                for (size_t i = 0; i < sc.nalloc; ++i) slots_[sc.first + i].dev_base = nullptr;
+            }
+            pinned_bytes_.store(0, std::memory_order_relaxed);
+        }
+        if (cfg_.unmap_chunk)
+            for (uint8_t* p : ptrs) cfg_.unmap_chunk(p);
+    }
+    /// deferred pins / unpins wait for drain_gpu_work (any thread; lock-free)
+    bool gpu_work_pending() const {
+        return retired_n_.load(std::memory_order_acquire) != 0 || pending_pin_n_.load(std::memory_order_acquire) != 0;
+    }
+    /// Execute deferred CUDA unmaps/frees and runtime chunk pins at a GPU-idle quiescent point (main thread, after
+    /// stream sync). Fast path is a single atomic check with zero locking.
+    void drain_gpu_work() {
+        if (!gpu_work_pending()) return;
+        std::vector<Chunk> unmap_list;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            unmap_list.swap(retired_pinned_);
+            retired_n_.store(0, std::memory_order_release);
+        }
+        for (const Chunk& ch : unmap_list) {
+            if (ch.dev_ptr != nullptr && cfg_.unmap_chunk) cfg_.unmap_chunk(ch.ptr);
+            os::anon_free(ch.ptr, ch.bytes);
+        }
+        while (pending_pin_n_.load(std::memory_order_acquire) > 0) {
+            uint8_t* ptr = nullptr;
+            size_t bytes = 0;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!pin_ok_ || !cfg_.map_chunk) {
+                    pending_pin_n_.store(0, std::memory_order_release);
+                    break;
+                }
+                bool found = false;
+                for (SClass& sc : classes_) {
+                    for (Chunk& ch : sc.chunks) {
+                        if (ch.dev_ptr == nullptr &&
+                            (cfg_.pin_budget == 0 || pinned_bytes_.load(std::memory_order_relaxed) + ch.bytes <= cfg_.pin_budget)) {
+                            ptr = ch.ptr;
+                            bytes = ch.bytes;
+                            pinning_ptr_ = ptr;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) break;
+                }
+                if (!found) {
+                    pending_pin_n_.store(0, std::memory_order_release);
+                    break;
+                }
+            }
+            uint8_t* dp = cfg_.map_chunk(ptr, bytes);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                pinning_ptr_ = nullptr;
+                if (dp == nullptr) {
+                    pin_ok_ = false;
+                    pending_pin_n_.store(0, std::memory_order_release);
+                    break;
+                }
+                bool attached = false;
+                for (SClass& sc : classes_) {
+                    size_t off = 0;
+                    for (Chunk& ch : sc.chunks) {
+                        const size_t c_slots = ch.bytes / sc.slot_bytes;
+                        if (ch.ptr == ptr) {
+                            ch.dev_ptr = dp;
+                            const size_t base_idx = sc.first + off;
+                            for (size_t i = 0; i < c_slots; ++i)
+                                slots_[base_idx + i].dev_base = dp + i * sc.slot_bytes;
+                            pinned_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+                            attached = true;
+                            break;
+                        }
+                        off += c_slots;
+                    }
+                    if (attached) break;
+                }
+                if (!attached) {
+                    retired_pinned_.push_back({ptr, bytes, dp});
+                    retired_n_.store(retired_pinned_.size(), std::memory_order_release);
+                }
+            }
+        }
+    }
     size_t slots_max() const { return nmax_; }
     size_t slots_now() const {   // (allocated)
         std::lock_guard<std::mutex> lk(mu_);
@@ -574,23 +686,30 @@ public:
     /// Returns the chunks given back.
     size_t watch() {
         const uint64_t av = cfg_.ram_avail ? cfg_.ram_avail() : ~uint64_t{0};
-        std::lock_guard<std::mutex> lk(mu_);
-        for (const SClass& sc : classes_) {
-            for (int s = sc.head; s >= 0;) {   // (the reads that landed: a failed one's slot back)
-                const int nx = slots_[(size_t) s].next;
-                settle(s);
-                s = nx;
+        std::vector<Chunk> free_unpinned;
+        size_t gave = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const SClass& sc : classes_) {
+                for (int s = sc.head; s >= 0;) {   // (the reads that landed: a failed one's slot back)
+                    const int nx = slots_[(size_t) s].next;
+                    settle(s);
+                    s = nx;
+                }
+            }
+            if (av == ~uint64_t{0}) return 0;
+            const size_t cb = std::max<size_t>(1, max_chunk_bytes_);
+            if (av < cfg_.floor) {
+                size_t pending_free = 0;
+                for (const Chunk& ch : retired_pinned_) pending_free += ch.bytes;
+                const size_t want = (size_t) (cfg_.floor - av);
+                if (want > pending_free) gave = shrink(want - pending_free, free_unpinned);
+                grow_ok_ = false;
+            } else {
+                grow_ok_ = av >= (uint64_t) cfg_.grow_room + cb;
             }
         }
-        if (av == ~uint64_t{0}) return 0;
-        const size_t cb = std::max<size_t>(1, max_chunk_bytes_);
-        size_t gave = 0;
-        if (av < cfg_.floor) {
-            gave = shrink((size_t) (cfg_.floor - av));
-            grow_ok_ = false;
-        } else {
-            grow_ok_ = av >= (uint64_t) cfg_.grow_room + cb;
-        }
+        for (const Chunk& ch : free_unpinned) os::anon_free(ch.ptr, ch.bytes);
         return gave;
     }
 
@@ -769,11 +888,15 @@ private:
         uint8_t* dp = nullptr;
         if (pin_ok_ && cfg_.map_chunk &&
             (cfg_.pin_budget == 0 || pinned_bytes_.load(std::memory_order_relaxed) + bytes <= cfg_.pin_budget)) {
-            dp = cfg_.map_chunk(p, bytes);
-            if (dp != nullptr) {
-                pinned_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+            if (!runtime_mode_) {
+                dp = cfg_.map_chunk(p, bytes);
+                if (dp != nullptr) {
+                    pinned_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+                } else {
+                    pin_ok_ = false;
+                }
             } else {
-                pin_ok_ = false;
+                pending_pin_n_.fetch_add(1, std::memory_order_release);
             }
         }
         sc.chunks.push_back({p, bytes, dp});
@@ -832,7 +955,7 @@ private:
         return s;
     }
     // chunks given back from the end across classes until `want_bytes` is reclaimed (mu_ held)
-    size_t shrink(size_t want_bytes) {
+    size_t shrink(size_t want_bytes, std::vector<Chunk>& free_unpinned) {
         size_t done = 0, reclaimed = 0;
         while (reclaimed < want_bytes) {
             int pick = -1;
@@ -841,6 +964,7 @@ private:
                 SClass& sc = classes_[k];
                 if (sc.chunks.empty()) continue;
                 const size_t c = sc.chunks.size() - 1;
+                if (sc.chunks[c].ptr == pinning_ptr_) continue;
                 const size_t c_slots = sc.chunks[c].bytes / sc.slot_bytes;
                 const size_t first_off = sc.nalloc - c_slots;
                 bool busy = false;
@@ -873,10 +997,17 @@ private:
                 slots_[sid].dev_base = nullptr;
             }
             if (ch.dev_ptr != nullptr && cfg_.unmap_chunk) {
-                cfg_.unmap_chunk(ch.ptr);
                 pinned_bytes_.fetch_sub(ch.bytes, std::memory_order_relaxed);
+                if (runtime_mode_) {
+                    retired_pinned_.push_back(ch);
+                    retired_n_.store(retired_pinned_.size(), std::memory_order_release);
+                } else {
+                    cfg_.unmap_chunk(ch.ptr);
+                    os::anon_free(ch.ptr, ch.bytes);
+                }
+            } else {
+                free_unpinned.push_back(ch);
             }
-            os::anon_free(ch.ptr, ch.bytes);
             sc.chunks.pop_back();
             sc.nalloc = first_off;
             nalloc_ -= c_slots;
@@ -964,6 +1095,11 @@ private:
     std::vector<uint64_t> asks_;
     bool grow_ok_ = true;
     bool pin_ok_ = true;
+    bool runtime_mode_ = false;
+    uint8_t* pinning_ptr_ = nullptr;
+    std::vector<Chunk> retired_pinned_;
+    std::atomic<size_t> retired_n_{0};
+    std::atomic<size_t> pending_pin_n_{0};
     std::atomic<size_t> pinned_bytes_{0};
     mutable std::mutex mu_;   // (the slots' bookkeeping; before q_mu_ when both)
     std::mutex q_mu_;
