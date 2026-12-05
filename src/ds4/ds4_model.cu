@@ -8823,8 +8823,14 @@ struct Model::Impl {
         }
         if (lane == 0) return off(copy_mode ? "every CPU-lane expert is copied into RAM" : "no expert is read in place");
         const bool spare = store_env("DS4_STORE_SPARE", 1) != 0;
-        const size_t sb = ExpertStore::slot_layout(geo);
-        const uint64_t cap = (uint64_t) sb * (uint64_t) (spare ? all : lane);
+        uint64_t cap = 0;
+        for (const Layer& l : L) {
+            if (l.mtp || l.il < 0 || l.il >= g.nl || l.lay.fmt != gg::kFmtMXFP4 || l.packed_host) continue;
+            const size_t lsb = ExpertStore::layer_slot_bytes(geo[(size_t) l.il]);
+            size_t cnt = spare ? (size_t) l.n_exp : 0;
+            if (!spare) for (int e = 0; e < l.n_exp; ++e) cnt += file_read(l, e) ? 1 : 0;
+            cap += (uint64_t) lsb * (uint64_t) cnt;
+        }
         const double req = store_request();
         uint64_t bytes = 0;
         if (req < 0) {
@@ -8850,6 +8856,34 @@ struct Model::Impl {
         c.unbuffered = store_env("DS4_STORE_UNBUFFERED", 0.0) != 0;   // (Windows: the buffered handles by default)
 #endif
         c.ram_avail = [this] { return ram_room(); };
+        const bool pin_store = store_env("DS4_STORE_PIN", 1.0) != 0 && devs.size() == 1 && !lane_env_off() &&
+                               (std::getenv("DS4_STREAM_ZC") == nullptr || std::atoi(std::getenv("DS4_STREAM_ZC")) != 0) &&
+                               (ln_dev.empty() || !ln_dev[0].integrated);
+        if (pin_store) {
+            const int dev_id = devs[0].id;
+            const unsigned pin_fl = copy_pin_flags(cudaHostRegisterPortable | cudaHostRegisterMapped);
+            const double pin_cap = std::max(0.0, store_env("DS4_STORE_PIN_GB", 0.0));
+            if (pin_cap > 0.0) c.pin_budget = (size_t) (pin_cap * 1e9);
+            c.map_chunk = [dev_id, pin_fl](void* p, size_t len) -> uint8_t* {
+                cudaSetDevice(dev_id);
+                if (cudaHostRegister(p, len, pin_fl) != cudaSuccess) {
+                    cudaGetLastError();
+                    return nullptr;
+                }
+                void* dp = nullptr;
+                if (cudaHostGetDevicePointer(&dp, p, 0) != cudaSuccess || dp == nullptr) {
+                    cudaGetLastError();
+                    cudaHostUnregister(p);
+                    return nullptr;
+                }
+                return (uint8_t*) dp;
+            };
+            c.unmap_chunk = [dev_id](void* p) {
+                cudaSetDevice(dev_id);
+                cudaHostUnregister(p);
+                cudaGetLastError();
+            };
+        }
         ExpertStore::Files f;
         bool direct = c.unbuffered;
         for (size_t i = 0; i < pk.files.size(); ++i) {
@@ -8866,9 +8900,10 @@ struct Model::Impl {
         store_put = store_env("DS4_STORE_PUT", 1.0) != 0;
         store_ahead = store_env("DS4_STORE_AHEAD", 0.0) != 0;
         store_flow = store_env("DS4_STORE_FLOW", 1.0) != 0;
-        std::fprintf(stderr, "ds4: RAM store (--ssd-cache): up to %zu experts in slots of %.1f MB (%.1f GB; the CPU lane "
-                             "reads %zu in place), %s, %d readers, %s; below %.1f GB of free RAM it gives RAM back\n",
-                     store->slots_max(), sb / 1e6, store->slots_max() * (double) sb / 1e9, lane,
+        const double avg_sb = store->slots_max() > 0 ? (double) store->budget_bytes() / (double) store->slots_max() : 0.0;
+        std::fprintf(stderr, "ds4: RAM store (--ssd-cache): up to %zu experts across %zu size classes (avg %.1f MB, %.1f GB; "
+                             "the CPU lane reads %zu in place), %s, %d readers, %s; below %.1f GB of free RAM it gives RAM back\n",
+                     store->slots_max(), store->num_classes(), avg_sb / 1e6, store->budget_bytes() / 1e9, lane,
                      c.policy == ExpertStore::kLfu ? "lfu" : "lru", c.readers,
                      direct ? "reads past the page cache" : "reads through the page cache (no unbuffered handle)",
                      c.floor / 1e9);
@@ -8892,8 +8927,13 @@ struct Model::Impl {
             const size_t n = store->preload(list, 0);
             std::fprintf(stderr, "ds4: RAM store: %zu experts read in at load (%.1f GB, %.1f s) - the profile's hottest "
                                  "CPU-lane experts first (%zu)%s\n",
-                         n, n * (double) sb / 1e9, (now_ms() - t0) / 1000.0, std::min(n, n_hot),
+                         n, n * avg_sb / 1e9, (now_ms() - t0) / 1000.0, std::min(n, n_hot),
                          spare ? ", then the VRAM ones it counts least (DS4_STORE_SPARE)" : "");
+        }
+        if (store->pinned()) {
+            ln_zc = true;
+            std::fprintf(stderr, "ds4: RAM store: %.1f GB CUDA-pinned across %zu size classes: streamed experts pulled in place\n",
+                         (double) store->pinned_bytes() / 1e9, store->num_classes());
         }
         store->watch_every(1000);
         store_stats();
@@ -16676,6 +16716,8 @@ struct Model::Impl {
         pcie::Pull* pull = nullptr;
         unsigned seq = 0;
         int slot[pcie::kSlots] = {}, e[pcie::kSlots] = {};
+        int sto[pcie::kSlots];   // pinned ExpertStore slot per pull slot (-1: none)
+        LaneJob() { for (int i = 0; i < pcie::kSlots; ++i) sto[i] = -1; }
         std::atomic<int> left{0};
         std::atomic<unsigned> bad{0};
         double t0 = 0, t_done = 0;   // its reads' start; the device's pull of the last one seen (0: not seen)
@@ -16807,7 +16849,7 @@ struct Model::Impl {
         const Layer& l = *J.l;
         const int i = J.slot[j], e = J.e[j];
         uint8_t* stg = ln_host + (size_t) i * ln_stride;
-        const bool zc = zc_ok(l, e);   // (in place: the device pulls it from where it lies, nothing to read)
+        const bool zc = zc_ok(l, e) || J.sto[i] >= 0;   // (in place: the device pulls it from where it lies, nothing to read)
         const bool held = zc || (!l.ram.empty() && l.ram[(size_t) e] >= 0);
         // (the RAM store's copy when it holds one: pinned while it is copied, nothing read from the files)
         const int ss = !held && store_reads(l, e) ? store->acquire(l.il, e) : -1;
@@ -16846,6 +16888,14 @@ struct Model::Impl {
         const volatile pcie::Pull* vp = J.pull;
         const unsigned long long tb = vp->t_beg, te = vp->t_end;
         J.t_dev = te > tb ? (double) (te - tb) / 1e6 : 0.0;
+        if (store) {
+            for (int k = 0; k < pcie::kSlots; ++k) {
+                if (J.sto[k] >= 0) {
+                    store->unpin(J.sto[k]);
+                    J.sto[k] = -1;
+                }
+            }
+        }
     }
     pcie::Mats lane_mats(const Layer& l) const {   // the layer's matrices in its blob
         pcie::Mats m;
@@ -16878,6 +16928,14 @@ struct Model::Impl {
     unsigned lane_wait() {
         if (ln_job.n > 0) ln_pool->wait();
         ln_job.n = 0;
+        if (store) {
+            for (int k = 0; k < pcie::kSlots; ++k) {
+                if (ln_job.sto[k] >= 0) {
+                    store->unpin(ln_job.sto[k]);
+                    ln_job.sto[k] = -1;
+                }
+            }
+        }
         return ln_job.bad.load();
     }
     // a pull's picks: src[i] for slot i (0: none), the read flags clear, then its seq (after a release fence); mat[i]:
@@ -16888,8 +16946,23 @@ struct Model::Impl {
         for (int i = 0; i < pcie::kSlots; ++i) {
             const bool on = ((mask >> i) & 1u) != 0u;
             const bool zc = on && l != nullptr && se != nullptr && zc_ok(*l, se[i]);
+            int sto_s = -1;
+            if (on && !zc && l != nullptr && se != nullptr && store && store->pinned() && !ln_no_done.load() &&
+                store_reads(*l, se[i])) {
+                const int ss = store->acquire(l->il, se[i]);
+                if (ss >= 0) {
+                    if (store->dev_mat_of(ss, 0) != 0ull) {
+                        sto_s = ss;
+                    } else {
+                        store->unpin(ss);
+                    }
+                }
+            }
+            ln_job.sto[i] = sto_s;
             P->src[i] = on ? (unsigned long long) (D.host_dev + (size_t) i * D.hstride) : 0ull;
-            for (int r = 0; r < 3; ++r) P->mat[i][r] = zc ? (unsigned long long) zc_mat(*l, se[i], r) : 0ull;
+            for (int r = 0; r < 3; ++r)
+                P->mat[i][r] = zc ? (unsigned long long) zc_mat(*l, se[i], r)
+                                  : (sto_s >= 0 ? (unsigned long long) store->dev_mat_of(sto_s, r) : 0ull);
             P->dst[i] = on && dst != nullptr ? dst[i] : 0ull;
             P->bad[i] = 0u;
         }
@@ -17533,7 +17606,8 @@ struct Model::Impl {
                 cudaMemset(b.sh, 0, (size_t) g.dim * 4);
             }
             C.key = lane_dev_key(C.dev) + " | " + C.fmt + " | " + std::to_string(cpu_threads()) + " threads, " +
-                    std::to_string(ln_readers) + " readers" + (copy_mode ? ", copies" : "");
+                    std::to_string(ln_readers) + " readers" + (copy_mode ? ", copies" : "") +
+                    (store && store->pinned() ? ", store_pin" : "");
             const pcie::Costs* cpu = nullptr;
             for (const auto& cd : cpu_done)
                 if (cd.first == C.fmt) cpu = &cd.second;
