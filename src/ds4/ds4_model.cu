@@ -8807,7 +8807,15 @@ struct Model::Impl {
         }
         if (!ram_tier && !warm.empty()) {   // copied into RAM (copy_experts decides), the rest read ahead into what is left
             std::vector<std::pair<int, int>> hot;
-            for (const Warm& w : warm) hot.push_back({w.layer, w.e});
+            const bool draft_ram = ds4_env("DS4_DRAFT_RAM") != nullptr && std::atoi(ds4_env("DS4_DRAFT_RAM")) != 0;
+            if (draft_ram) {
+                for (const Warm& w : warm)
+                    if (L[(size_t) w.layer].mtp) hot.push_back({w.layer, w.e});
+                for (const Warm& w : warm)
+                    if (!L[(size_t) w.layer].mtp) hot.push_back({w.layer, w.e});
+            } else {
+                for (const Warm& w : warm) hot.push_back({w.layer, w.e});
+            }
             if (!copy_experts(hot, err)) return false;
             if (copy_mode) {
                 warm.erase(std::remove_if(warm.begin(), warm.end(),
@@ -9654,6 +9662,12 @@ struct Model::Impl {
                     chunk_of[sl] = (int) c;
                     break;
                 }
+        std::vector<char> chunk_mtp(nc, 0);
+        for (const Layer& l : L)
+            if (l.mtp && !l.ram.empty())
+                for (int e = 0; e < l.n_exp; ++e)
+                    if (l.ram[(size_t) e] >= 0 && chunk_of[(size_t) l.ram[(size_t) e]] >= 0)
+                        chunk_mtp[(size_t) chunk_of[(size_t) l.ram[(size_t) e]]] = 1;
         if (pin_by_need()) {
             std::vector<double> need(nc, 0.0);
             for (const Layer& l : L)
@@ -9670,6 +9684,7 @@ struct Model::Impl {
             double gb = 0;
             for (size_t k = 0; k < nc; ++k) {
                 const size_t c = order[k];
+                if (chunk_mtp[c]) continue;
                 if (pin_cap_gb > 0 && gb + (double) ram_chunk_bytes[c] / 1e9 > pin_cap_gb) break;
                 if (cudaHostRegister(ram_chunks[c], ram_chunk_bytes[c], pin_fl) != cudaSuccess) {
                     cudaGetLastError();
@@ -9685,10 +9700,14 @@ struct Model::Impl {
             for (int t = 0; t < 8; ++t)
                 th.emplace_back([&] {
                     for (size_t c; (c = next.fetch_add(1)) < nc;)
-                        done[c] = cudaHostRegister(ram_chunks[c], ram_chunk_bytes[c], pin_fl) == cudaSuccess;
+                        if (!chunk_mtp[c])
+                            done[c] = cudaHostRegister(ram_chunks[c], ram_chunk_bytes[c], pin_fl) == cudaSuccess;
                 });
             for (auto& t : th) t.join();
-            if (std::find(done.begin(), done.end(), 0) != done.end()) {
+            bool any_fail = false;
+            for (size_t c = 0; c < nc; ++c)
+                if (!chunk_mtp[c] && !done[c]) any_fail = true;
+            if (any_fail) {
                 cudaGetLastError();
                 for (size_t c = 0; c < nc; ++c)
                     if (done[c]) cudaHostUnregister(ram_chunks[c]);
