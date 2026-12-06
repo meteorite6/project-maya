@@ -9756,13 +9756,14 @@ struct Model::Impl {
             double pin_cap = pin_env != nullptr ? std::max(0.0, std::atof(pin_env)) : (double) c.budget / 1e9;
 #if defined(_WIN32)
             // Adaptive Windows WDDM pin guard: total CUDA-pinned host RAM (store_pin + lent + stage/pre_stage)
-            // must stay below ~66% of total physical RAM (~67.8 GB on 96 GiB) AND leave DS4_PIN_HEADROOM_GB
-            // (default 18 GB) below live available physical RAM so Windows never degrades PCIe DMA/TLB speed!
-            const double pin_hr_gb = std::max(0.0, store_env("DS4_PIN_HEADROOM_GB", 18.0));
+            // stays below 75% of total physical RAM (~77 GB on 96 GiB) AND leaves DS4_PIN_HEADROOM_GB
+            // (default 10 GB) below live available physical RAM so 100% of RAM store can be pinned when
+            // free RAM is healthy while still preventing WDDM DMA/TLB cliffs under memory pressure.
+            const double pin_hr_gb = std::max(0.0, store_env("DS4_PIN_HEADROOM_GB", 10.0));
             const double post_gb = (double) post_pin_bytes / 1e9;
             double safe_pin = pin_cap;
             if (com.ram != ~uint64_t{0} && com.ram > 0) {
-                const double total_cap = std::max(0.0, 0.66 * ((double) com.ram / 1e9) - post_gb);
+                const double total_cap = std::max(0.0, 0.75 * ((double) com.ram / 1e9) - post_gb);
                 safe_pin = std::min(safe_pin, total_cap);
             }
             if (avail_now != ~uint64_t{0} && pin_hr_gb > 0.0) {
@@ -17584,11 +17585,13 @@ struct Model::Impl {
                     po = ord;
                 }
                 if (!ents.empty()) {
+                    const int64_t misses0 = store ? store->counts().misses.load(std::memory_order_relaxed) : 0;
                     const double tc = now_ms();
                     if (store && store->covers(l.il)) cpu_experts_store(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
+                    if (store && store->counts().misses.load(std::memory_order_relaxed) != misses0) lt.warm = false;
                     const int D = g.dim;
                     // (DS4_LANE_PARITY: each slot's output as its pick's own part - the device sums it in the pick's
                     //  place, as it would have summed the expert from its VRAM; no weighted sum here.  A tensor-parallel
@@ -18066,13 +18069,34 @@ struct Model::Impl {
                 if (full_zc && !tok_ab_off) {
                     // Full coverage replaces only the streaming arm. The whole-step check's CPU arm and fallback stay intact.
                     m = (1u << n) - 1u;
-                } else {
-                    const int cap_slots = zc_pin_filter && cold == 0 ? std::min(D.slots, n_st) : D.slots;
-                    m = cap_slots > 0 ? pcie::split(C.cost, n, cold, cap_slots) : 0u;
-                    if (zc_pin_filter && m != 0u) {
-                        for (int j = n_st; j < n; ++j)
-                            if (((cold >> j) & 1u) == 0u) m &= ~(1u << j);
+                } else if (zc_pin_filter) {
+                    // Only zero-copy CUDA-pinned experts (0..n_st-1) are streamed: never stream unpinned RAM-store
+                    // experts or cold SSD experts (no host memcpy or disk reader contention), and never let a
+                    // disk-streaming ab[1]=-1 verdict disable zero-copy PCIe streaming for the warm pinned picks.
+                    const int max_s = std::min(D.slots, n_st);
+                    double bt = pcie::split_time(C.cost, n, cold, 0u);
+                    int bs = 0;
+                    if (C.cost.ok() && max_s > 0) {
+                        for (int s_ = 1; s_ <= max_s; ++s_) {
+                            const unsigned cm = (1u << s_) - 1u;
+                            const double tm = pcie::split_time(C.cost, n, cold, cm);
+                            if (tm < bt - 1e-9 || (tm <= bt + 1e-9 && s_ < bs)) {
+                                m = cm;
+                                bt = tm;
+                                bs = s_;
+                            }
+                        }
                     }
+                    LaneAB& A = C.ab[0];
+                    if (m != 0 && (A.verdict < 0 || tok_ab_off))
+                        m = 0;
+                    else if (m != 0 && cold == 0 && A.verdict == 0 && !ln_no_done.load()) {
+                        lt.ab = 0;
+                        lt.ab_split = (A.flip ^= 1) != 0;
+                        if (!lt.ab_split) m = 0;
+                    }
+                } else {
+                    m = pcie::split(C.cost, n, cold, D.slots);
                     LaneAB& A = C.ab[cold != 0 ? 1 : 0];
                     if (m != 0 && (A.verdict < 0 || tok_ab_off))   // (tok_ab_off: the whole-step check's turn, or its verdict)
                         m = 0;
@@ -18202,7 +18226,7 @@ struct Model::Impl {
         if (k.ok() && !off && ln_force.empty()) {
             static const double win_slope = [] {
                 const char* v = std::getenv("DS4_WIN_CPU_SLOPE");
-                return v != nullptr ? std::max(0.0, std::atof(v)) : 0.30;
+                return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
             }();
             double total_extra = (double) fixed_extra;
             for (const auto& e_ : ex) total_extra += (double) (-e_.first - 1);
