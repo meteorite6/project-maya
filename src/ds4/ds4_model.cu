@@ -5395,15 +5395,33 @@ struct Model::Impl {
                                 }
                     if (fl)   // (each part read unbuffered from its offset rounded down: a page more each)
                         cp->stage_stride = std::max(cp->stage_stride, flow_stride());
-                    // Decouple host staging slots from VRAM ring_n: 96 demand staging slots (= ring_n -> 0 stage wait!) +
-                    // up to 192 cross-layer SSD prefetch slots (~2.5 GB total host RAM, 0 VRAM).
+                    // Decouple host staging slots from VRAM ring_n, dynamically scaled by live available RAM so
+                    // staging/prefetch buffers never push Windows into paging or the CUDA pin cliff.
+                    const uint64_t av_stage = ram_room();
+                    const double ram_hr_s = store_env("DS4_RAM_HEADROOM_GB", 8.0);
+                    const double floor_s = std::max(ram_hr_s, store_env("DS4_STORE_FLOOR_GB", 6.0));
                     const char* sm = std::getenv("DS4_STAGE_SLOTS");
-                    const int min_s = sm != nullptr ? std::max(4, std::atoi(sm)) : 96;
+                    int def_s = 64;
+                    if (av_stage != ~uint64_t{0}) {
+                        if (av_stage < (uint64_t) (18.0 * 1e9)) def_s = 32;
+                        else if (av_stage < (uint64_t) (28.0 * 1e9)) def_s = 48;
+                    }
+                    const int min_s = sm != nullptr ? std::max(4, std::atoi(sm)) : def_s;
                     cp->S = fl ? std::max(cp->ring_n, min_s) : cp->ring_n;
                     if (!halloc(cp->stage, (size_t) cp->S * cp->stage_stride, err)) return false;
                     if (fl && devs.size() == 1) {
                         const char* pm_e = std::getenv("DS4_PRE_SLOTS");
-                        int want_pre = pm_e != nullptr ? std::max(0, std::atoi(pm_e)) : 256;
+                        int want_pre = pm_e != nullptr ? std::max(0, std::atoi(pm_e)) : 128;
+                        const uint64_t av_pre = ram_room();
+                        const uint64_t keep_b = (uint64_t) (std::max(2.0, floor_s) * 1e9);
+                        if (av_pre != ~uint64_t{0} && cp->stage_stride > 0) {
+                            if (av_pre <= keep_b) {
+                                want_pre = 0;
+                            } else {
+                                const int max_fit = (int) ((av_pre - keep_b) / cp->stage_stride);
+                                if (want_pre > max_fit) want_pre = (max_fit / 16) * 16;
+                            }
+                        }
                         bool pre_ok = false;
                         while (want_pre >= 32) {
                             if (halloc(cp->pre_stage, (size_t) want_pre * cp->stage_stride, err)) {
@@ -9666,10 +9684,30 @@ struct Model::Impl {
             cap += (uint64_t) lsb * (uint64_t) cnt;
         }
         const double req = store_request();
+        const uint64_t avail_now = ram_room();
+        const os::Commit com = os::commit();
+        // Estimate pinned host RAM allocated AFTER store_open() (lent_ram_init + chunk stage/pre_stage) so the store
+        // leaves genuine headroom and never drives Windows into working-set trimming / pagefile thrashing.
+        uint64_t post_pin_bytes = 0;
+        if (devs.size() == 1) {
+            const char* lv = std::getenv("DS4_LENT_RAM_GB");
+            const double lent_gb = lv != nullptr ? std::max(0.0, std::atof(lv)) : 3.8;
+            size_t max_blob = 0;
+            for (const Layer& l : L)
+                if (!l.mtp && l.lay.fmt == gg::kFmtMXFP4) max_blob = std::max(max_blob, l.blob);
+            const size_t stride_est = max_blob > 0 ? ((max_blob + 16383) & ~(size_t) 4095) : (size_t) (9ULL << 20);
+            const char* sm = std::getenv("DS4_STAGE_SLOTS");
+            const char* pm = std::getenv("DS4_PRE_SLOTS");
+            const int s_est = sm != nullptr ? std::max(4, std::atoi(sm)) : 64;
+            const int p_est = pm != nullptr ? std::max(0, std::atoi(pm)) : 128;
+            post_pin_bytes = (uint64_t) (lent_gb * 1e9) + (uint64_t) (s_est + p_est) * (uint64_t) stride_est;
+        }
+        const double headroom_gb = std::max(0.0, store_env("DS4_RAM_HEADROOM_GB", 8.0));
+        const uint64_t headroom_b = (uint64_t) (headroom_gb * 1e9);
         uint64_t bytes = 0;
         if (req < 0) {
-            const double room = std::max(0.0, store_env("DS4_STORE_ROOM_GB", 12.0));
-            bytes = store_auto_bytes(ram_room(), (uint64_t) (room * 1e9), cap, (uint64_t) 4e9);
+            const double room = std::max(headroom_gb, store_env("DS4_STORE_ROOM_GB", 12.0));
+            bytes = store_auto_bytes(avail_now, (uint64_t) (room * 1e9) + post_pin_bytes, cap, (uint64_t) 4e9);
             if (bytes == 0) {
                 char b[160];
                 std::snprintf(b, sizeof b, "too little RAM free (auto: the free RAM less %.0f GB, 4 GB at least)", room);
@@ -9677,10 +9715,28 @@ struct Model::Impl {
             }
         } else {
             bytes = std::min<uint64_t>(cap, (uint64_t) (req * 1e9));
+            if (headroom_b > 0 && avail_now != ~uint64_t{0}) {
+                const uint64_t reserve = headroom_b + post_pin_bytes;
+                const uint64_t safe_phys = avail_now > reserve ? (avail_now - reserve) : 0;
+                uint64_t safe = safe_phys;
+                if (com.avail != ~uint64_t{0}) {
+                    const uint64_t safe_com = com.avail > reserve ? (com.avail - reserve) : 0;
+                    safe = std::min(safe, safe_com);
+                }
+                if (safe < bytes) {
+                    const uint64_t clamped = safe >= (uint64_t) 4e9 ? safe : 0;
+                    std::fprintf(stderr,
+                                 "ds4: RAM guard: avail %.1f GB (post-pin %.1f GB + headroom %.1f GB) -> "
+                                 "clamping --ssd-cache %.1f GB -> %.1f GB to prevent paging/decode slowdown\n",
+                                 avail_now / 1e9, post_pin_bytes / 1e9, headroom_gb, bytes / 1e9, clamped / 1e9);
+                    bytes = clamped;
+                    if (bytes == 0) return off("insufficient free RAM to satisfy DS4_RAM_HEADROOM_GB");
+                }
+            }
         }
         ExpertStore::Cfg c;
         c.budget = (size_t) bytes;
-        c.floor = (size_t) (std::max(0.0, store_env("DS4_STORE_FLOOR_GB", 4.0)) * 1e9);
+        c.floor = (size_t) (std::max(0.0, store_env("DS4_STORE_FLOOR_GB", 6.0)) * 1e9);
         c.grow_room = std::max(c.floor, (size_t) (std::max(0.0, store_env("DS4_STORE_GROW_GB", 8.0)) * 1e9));
         c.policy = o.ssd_policy == 1 ? ExpertStore::kLfu : ExpertStore::kLru;
         if (const char* v = ds4_env("DS4_STORE_POLICY"))   // (beside the flag's default)
@@ -9697,32 +9753,53 @@ struct Model::Impl {
             const int dev_id = devs[0].id;
             const unsigned pin_fl = copy_pin_flags(cudaHostRegisterPortable | cudaHostRegisterMapped);
             const char* pin_env = std::getenv("DS4_STORE_PIN_GB");
-            double pin_cap = pin_env != nullptr ? std::max(0.0, std::atof(pin_env)) : 0.0;
+            double pin_cap = pin_env != nullptr ? std::max(0.0, std::atof(pin_env)) : (double) c.budget / 1e9;
 #if defined(_WIN32)
-            // Windows WDDM caps total CUDA-pinned host RAM (~76-78 GB on 96 GB systems); leave headroom for
-            // lc_arena (3.8 GB) + c.stage + c.pre_stage (2.8 GB) so high --ssd-cache never hits the pin cliff!
-            if (pin_env == nullptr && c.budget > (size_t) 64e9) pin_cap = 64.0;
+            // Adaptive Windows WDDM pin guard: total CUDA-pinned host RAM (store_pin + lent + stage/pre_stage)
+            // must stay below ~66% of total physical RAM (~67.8 GB on 96 GiB) AND leave DS4_PIN_HEADROOM_GB
+            // (default 18 GB) below live available physical RAM so Windows never degrades PCIe DMA/TLB speed!
+            const double pin_hr_gb = std::max(0.0, store_env("DS4_PIN_HEADROOM_GB", 18.0));
+            const double post_gb = (double) post_pin_bytes / 1e9;
+            double safe_pin = pin_cap;
+            if (com.ram != ~uint64_t{0} && com.ram > 0) {
+                const double total_cap = std::max(0.0, 0.66 * ((double) com.ram / 1e9) - post_gb);
+                safe_pin = std::min(safe_pin, total_cap);
+            }
+            if (avail_now != ~uint64_t{0} && pin_hr_gb > 0.0) {
+                const double avail_cap = std::max(0.0, ((double) avail_now / 1e9) - post_gb - pin_hr_gb);
+                safe_pin = std::min(safe_pin, avail_cap);
+            }
+            if (safe_pin + 0.5 < pin_cap) {
+                std::fprintf(stderr,
+                             "ds4: PIN guard: avail %.1f GB / total %.1f GB (post-pin %.1f GB, pin-headroom %.1f GB) -> "
+                             "adaptive pin %.1f GB (cap %.1f GB)\n",
+                             avail_now == ~uint64_t{0} ? 0.0 : avail_now / 1e9,
+                             com.ram == ~uint64_t{0} ? 0.0 : com.ram / 1e9, post_gb, pin_hr_gb, safe_pin, pin_cap);
+            }
+            pin_cap = safe_pin;
 #endif
-            if (pin_cap > 0.0) c.pin_budget = (size_t) (pin_cap * 1e9);
-            c.map_chunk = [dev_id, pin_fl](void* p, size_t len) -> uint8_t* {
-                cudaSetDevice(dev_id);
-                if (cudaHostRegister(p, len, pin_fl) != cudaSuccess) {
-                    cudaGetLastError();
-                    return nullptr;
-                }
-                void* dp = nullptr;
-                if (cudaHostGetDevicePointer(&dp, p, 0) != cudaSuccess || dp == nullptr) {
-                    cudaGetLastError();
+            if (pin_cap > 0.0) {
+                c.pin_budget = std::min<size_t>(c.budget, (size_t) (pin_cap * 1e9));
+                c.map_chunk = [dev_id, pin_fl](void* p, size_t len) -> uint8_t* {
+                    cudaSetDevice(dev_id);
+                    if (cudaHostRegister(p, len, pin_fl) != cudaSuccess) {
+                        cudaGetLastError();
+                        return nullptr;
+                    }
+                    void* dp = nullptr;
+                    if (cudaHostGetDevicePointer(&dp, p, 0) != cudaSuccess || dp == nullptr) {
+                        cudaGetLastError();
+                        cudaHostUnregister(p);
+                        return nullptr;
+                    }
+                    return (uint8_t*) dp;
+                };
+                c.unmap_chunk = [dev_id](void* p) {
+                    cudaSetDevice(dev_id);
                     cudaHostUnregister(p);
-                    return nullptr;
-                }
-                return (uint8_t*) dp;
-            };
-            c.unmap_chunk = [dev_id](void* p) {
-                cudaSetDevice(dev_id);
-                cudaHostUnregister(p);
-                cudaGetLastError();
-            };
+                    cudaGetLastError();
+                };
+            }
         }
         ExpertStore::Files f;
         bool direct = c.unbuffered;
@@ -18072,16 +18149,17 @@ struct Model::Impl {
         const LaneDev& D = ln_dev[(size_t) C.dev];
         // the window's distinct experts: (tokens, expert), in RAM ones the candidates
         std::vector<std::pair<int, int>> ex;   // (-tokens, expert)
-        int n_u = 0, n_cold = 0;
+        int n_u = 0, n_cold = 0, cold_extra = 0;
         {
             std::vector<std::pair<int, int>> sp = picks;
             std::sort(sp.begin(), sp.end());
             for (size_t a = 0; a < sp.size();) {
                 size_t b = a;
                 while (b < sp.size() && sp[b].first == sp[a].first) ++b;
+                const int m = (int) (b - a);
                 ++n_u;
-                if (lane_warm(l, sp[a].first)) ex.push_back({-(int) (b - a), sp[a].first});
-                else ++n_cold;
+                if (lane_warm(l, sp[a].first)) ex.push_back({-m, sp[a].first});
+                else { ++n_cold; cold_extra += (m - 1); }
                 a = b;
             }
         }
@@ -18093,11 +18171,20 @@ struct Model::Impl {
         // last token's turn: only its verdict, unless the lane pulls in place, which is what that check guards against)
         const bool off = !ln_zc && (tok_ab.verdict < 0 || A.verdict < 0);
         if (k.ok() && !off && ln_force.empty()) {
+            static const double win_slope = [] {
+                const char* v = std::getenv("DS4_WIN_CPU_SLOPE");
+                return v != nullptr ? std::max(0.0, std::atof(v)) : 0.30;
+            }();
+            double total_extra = (double) cold_extra;
+            for (const auto& e_ : ex) total_extra += (double) (-e_.first - 1);
+            double pref_extra = 0.0;
             double bt = 1e30;
             const int top = std::min({(int) ex.size(), D.slots, ln_win_max});
             for (int s_ = 0; s_ <= top; ++s_) {
+                if (s_ > 0) pref_extra += (double) (-ex[(size_t) (s_ - 1)].first - 1);
                 const int nc = n_u - s_;
-                const double tc = nc > 0 ? k.oc + k.c * nc + k.disk * n_cold : 0.0, tp = s_ > 0 ? k.op + k.p * s_ : 0.0;
+                const double cpu_eq = (double) nc + win_slope * (total_extra - pref_extra);
+                const double tc = nc > 0 ? k.oc + k.c * cpu_eq + k.disk * n_cold : 0.0, tp = s_ > 0 ? k.op + k.p * s_ : 0.0;
                 const double tm = std::fmax(tc, tp) + k.g * s_;
                 if (tm < bt - 1e-9) bt = tm, ns = s_;
             }
@@ -18581,9 +18668,13 @@ struct Model::Impl {
                     size_t rot = 0;
                     lane_cpu_ms(l, ex, 3, 2, rot);
                     const double tc = lane_cpu_ms(l, ex, 3, 3, rot);
-                    lane_stream_ms(l, C.dev, ex, 3, 1, rot, b);
-                    const double ts = lane_stream_ms(l, C.dev, ex, 3, 3, rot, b);
+                    lane_stream_ms(l, C.dev, ex, 3, 2, rot, b);
+                    double ts = lane_stream_ms(l, C.dev, ex, 3, 3, rot, b);
                     const double wc = k.oc + 3 * k.c, ws = k.op + 3 * k.p;
+                    if (ts > 1.35 * ws) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        ts = std::min(ts, lane_stream_ms(l, C.dev, ex, 3, 3, rot, b));
+                    }
                     have = tc > 0 && ts > 0 && tc < 1.35 * wc && tc > wc / 1.35 && ts < 1.35 * ws && ts > ws / 1.35;
                     if (have) {
                         C.start = C.cost = k;
