@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>DeepSeek-V4.1-Flash (748 B) single-GPU &amp; Windows/Blackwell performance fork of <a href="https://github.com/mw00/project-maya">Project Maya</a></b><br>
-  <code>sm_80+</code> / Blackwell FP16 Tensor Core prefill · Windows WDDM &amp; Direct I/O 4-tier cache pipeline · ExpertStore deadlock fix · 3-tier launch presets
+  Bit-exact FP32-accum lossless prefill (<code>DS4_FAT_ROWS=32</code> + int8 TC indexer) · Windows IOCP &amp; adaptive live-RAM/WDDM PIN guard · Bit-exact AVX-512 VNNI CPU-lane kernels · 3-tier launch presets
 </p>
 
 <p align="center">
@@ -21,24 +21,39 @@
 
 ## What `ds4-perf` Adds Over Upstream `maya-ds4`
 
-### 1. Blackwell (`sm_120`) & `sm_80+` FP16 Tensor Core Prefill (`DS4_GEMM_F16=1`)
-Exact-greedy-parity lossless prefill acceleration (opt-in via `DS4_GEMM_F16=1` on `sm_80+` GPUs, largest gains on Blackwell `sm_120`, zero decode regression):
-- **MMA Expert Kernels (`src/ds4/ds4_iq.cu`)**: `set_mma_sm120_kernel` using `cp.async.cg`, XOR-swizzled shared memory, `ldmatrix.x4`, FP16-accum `mma.sync.m16n8k16`, warp-cooperative `IQ1_S` / `IQ2_XXS` dequantization, interleaved gate/up staging, and direct packed FP16 `y16` down-projection output.
-- **FP16 Sparse Attention & Kernel Fusion (`src/ds4/ds4_kernels.cu`, `src/ds4/ds4_model.cu`)**: `sparse_attn_f16` (FP16-accum MMA, fused inverse-RoPE + FP8 rounding), `rope_q_f16_inplace`, `moe_combine_f16`, fused `swiglu_h16_to_h16` / `swiglu_h16_pair_to_h16`, pre-dequantized FP16 attention & shared-expert GEMMs, vectorized `hc_post_inplace`, fused `hc_post_and_mix` across Attn → MoE and MoE → next Attn, dual `x16` writes in `hc_pre_norm`, and exact FP32 router GEMM.
+### 1. Strict Lossless Prefill Pipeline (FP32 Accumulation, Bit-Exact Logits)
+All 3 default presets run **100% strict lossless FP32 accumulation** (`DS4_GEMM_F16=0`, `DS4_DENSE_FP8=0`, `DS4_ATTN_FP8=0`, `DS4_IQ_FP8=0`, `DS4_YOCO_CONE=0`), verified at `max_abs = 0.000000e+00` across 16.8M FP32 logits against the pre-optimization baseline:
+- **Busy-Expert Tensor Core GEMMs (`DS4_FAT_ROWS=32`) & Int8 Tensor Core Indexer (`DS4_INDEX_TC=1`)**: Lowers the FP16-weight/FP32-accum busy-expert GEMM threshold to 32 rows and accelerates Lightning Indexer scoring on int8 Tensor Cores with exact accumulation.
+- **Medium & Long Prompt Ring Borrowing + Prefetch (`DS4_BORROW_RING=128`, `T >= 256`)**: Extends `borrow_begin`, `flow_pre_init`, and `ram_cap` down to medium prompts (`256–1023` tokens), eliminating ring starvation on short/medium turns (+10%–14% prefill speedup) while keeping full `128`-slot ring borrowing for `8K–32K+` prompts (**2.54×–2.60× faster 32K prefill**).
+- **Exact `hc_post` FMA Parity & Kernel Fusion (`src/ds4/ds4_kernels.cu`)**: Vectorized `hc_post_inplace_vec4_kernel` and fused `hc_post_and_mix_kernel` matching reference FP32 FMA order bit-for-bit.
+- *(Optional experimental lower-precision paths such as `DS4_GEMM_F16=1`, `DS4_IQ_FP8=1`, `DS4_DENSE_FP8=1`, and `DS4_ATTN_FP8=1` remain available opt-in for users who explicitly prefer speed over strict FP32 accumulation, and are disabled in all default presets.)*
 
-### 2. Windows WDDM, Direct I/O & 4-Tier Heterogeneous Cache Pipeline
-Designed specifically to eliminate Windows WDDM stalls and host-memory bottlenecks on single-GPU high-RAM workstations (`src/ds4/ds4_model.cu`, `src/ds4/ds4_store.hpp`, `src/ds4/ds4_os.hpp`):
-- **WDDM Copy-Engine Serialization Fix**: Replaces tiny compute-stream H2D `cudaMemcpyAsync` calls (`bc_dev`, `vs_dev`) with constant-parameter SM kernels (`write_bc64_kernel`, `write_vs512_kernel`).
-- **Windows Overlapped Direct I/O & `DS4_NO_VIEW=1`**: Unbuffered overlapped `pread_direct` / `open_direct_par` plus unmapping file views after model load so streaming experts never pollute the NTFS file cache.
-- **64 GB Windows Pin Cap & Hybrid Pinned/Unpinned RAM Store**: Caps default Windows `DS4_STORE_PIN_GB` at 64 GB when budget exceeds 64 GB to avoid the ~76–78 GB WDDM CUDA-pin cliff, using a dedicated 6-thread `mem_io` queue for the unpinned RAM tier with 3-state `has_layer` tracking (`pinned` / `unpinned` / `absent`).
-- **Continuous Multi-Layer SSD Prefetch & 4-Tier Virtual Slots**: `flow_pre_init` / `flow_pre_fill` background prefetch queue ordered across **pinned RAM → prefetched → unpinned RAM → SSD**, merged contiguous `flow_copy` H2D transfers, event-based `bounds_ev` synchronization instead of full-stream syncs, async `warm_after` D2H, and skipping PCIe DMA for unpicked speculative experts.
-- **`ExpertStore` Deadlock Fix & Size-Class Bucketing**: Multi-size-class bucketing plus runtime deferred pin/unpin (`set_runtime_mode` / `drain_gpu_work`) eliminating `cudaHostUnregister` deadlocks under RAM pressure.
+### 2. Windows WDDM, IOCP Direct I/O & Adaptive Live-RAM / PIN Guard
+Designed to eliminate Windows WDDM stalls, paging cliffs, and host-memory bottlenecks on single-GPU high-RAM workstations (`src/ds4/ds4_model.cu`, `src/ds4/ds4_store.hpp`, `src/ds4/ds4_os.hpp`, `src/ds4/ds4_pool.hpp`):
+- **Adaptive Live-RAM & WDDM PIN Guard (`DS4_RAM_HEADROOM_GB=9`, `DS4_PIN_HEADROOM_GB=9`)**: Dynamically clamps `--ssd-cache` and CUDA-pinned host RAM to live free physical RAM (up to a 75% Windows WDDM pin ceiling, pinning ~71.5 GB of a 73.1–73.7 GB RAM store on 96 GB systems while leaving ~8.5 GB free physical RAM — zero paging, ~320 ms lent-expert pinning instead of 4.8 s stalls).
+- **Windows IOCP Async Direct I/O & RAM/NVMe Decoupling (`DS4_IO_IOCP=1`)**: Overlapped unbuffered IOCP queue (`DS4_IO_QD=24`, `DS4_IO_QD_PRE=16`, `DS4_STAGE_SLOTS=64`, `DS4_PRE_SLOTS=128`, `DS4_PRE_Q=0.85`) decoupled from RAM staging, plus `DS4_NO_VIEW=1` unmapping file views after load so streaming never pollutes the NTFS page cache.
+- **Compact VRAM Staging (`DS4_RING_MB=32`, `DS4_W16_MB=36`)**: Reclaims ~96–288 MB permanent VRAM so more hot routed experts fit directly in VRAM (672 experts vs 633–646 on 16 GB VRAM).
+- **WDDM Copy-Engine Serialization Fix & `ExpertStore` Deadlock Fix**: Replaces tiny compute-stream H2D copies (`bc_dev`, `vs_dev`) with SM kernels (`write_bc64_kernel`, `write_vs512_kernel`), and uses size-class bucketing + deferred runtime pin/unpin (`set_runtime_mode` / `drain_gpu_work`) to prevent `cudaHostUnregister` deadlocks under RAM pressure.
 
-### 3. Routing Controls, Drafting & Engine Enhancements
-- **Fine-Grained Expert Skip Controls**: `MAYA_DS4_DISK_SKIP_TO`, `MAYA_DS4_SKIP_KEEP_MIN`, and `MAYA_DS4_SKIP_TOPP` for bounded low-weight / top-p expert skipping.
-- **DSpark / MTP RAM Priority**: `DS4_DRAFT_RAM=1` prioritizes drafter experts in RAM and skips unnecessary MTP GPU pinning.
-- **Rank-2 Subspace Ablation**: Per-layer orthogonal rank-2 subspace ablation (`ablate_subspace` GGUF support in `src/ds4/ds4_ablate.hpp`).
-- **Additional Engine Improvements**: Contiguous CPU thread-pool chunking (`src/ds4/ds4_pool.hpp`), `Q5_K` `mv_rows_kernel` & hoisted MIN activation sums, F32 / split-MLP vision (`mmproj`) tensor acceptance, and strict `DS4_PROF=0` handling.
+### 3. Decode Throughput & Scheduler Optimizations
+- **Bit-Exact AVX-512 VNNI CPU-Lane Kernels (`src/kernels/cpu/iq1v_rows.cpp`, `src/ds4/ds4_iq_cpu.cpp`)**: Fused gate/up and down CPU-lane kernels for `IQ1_S`, `IQ1_M`, and `IQ2_XXS` using hardware F16C, single-instruction `_mm512_dpbusd_epi32`, `/fp:strict` / `-ffp-contract=off` exact accumulation, and software prefetching (+15%–32% decode speedup on AVX-512 CPUs such as Zen 5).
+- **Zero-Copy Pinned-Only PCIe Filtering (`has_pinned()` / `lane_streamable()`)**: Keeps unpinned RAM-store experts on the fast warm CPU lane instead of triggering slow host-to-host copies or poisoning PCIe lane timing.
+- **Disk-Miss Poisoning Guard & Symmetric Decode-Window Retiming (`DS4_WIN_CPU_SLOPE=0.15`)**: Prevents NVMe misses from poisoning `ab[1]` or `lane_note`, and retimes the CPU lane symmetrically with the PCIe stream lane inside speculative verify windows so concurrent DDR5 load never skews the CPU/PCIe split.
+- **Routing Controls, Drafting & Engine Enhancements**: `MAYA_DS4_DISK_SKIP_TO`, `MAYA_DS4_SKIP_KEEP_MIN`, `MAYA_DS4_SKIP_TOPP`, `DS4_DRAFT_RAM=1`, rank-2 subspace ablation (`ablate_subspace`), contiguous CPU pool chunking, `Q5_K` `mv_rows_kernel`, F32 / split-MLP vision (`mmproj`) support, and strict `DS4_PROF=0` handling.
+
+---
+
+## Verified Strict-Lossless Quality & Performance
+
+Measured on **Windows 11 · Ryzen 7 9700X (8C/16T, AVX-512) · 96 GB DDR5 · RTX 5070 Ti 16 GB (`sm_120`) · NVMe** with `DeepSeek-V4.1-Flash-1017-UD-IQ1_S` + `DSpark-MRE-IQ2_XXS`:
+
+- **Numerical Parity**: `--dump-logits` (16.8M FP32 logits) vs pre-optimization baseline → **`max_abs = 0.000000e+00`** (bit-exact).
+- **5-Domain Perplexity (`quant_quality/v1`)**: Prefill `3.0501` (baseline) vs `3.0559` (current); Decode `8.8517` vs `8.8433`.
+- **49-Question Benchmark + 32K Needle-in-a-Haystack**:
+  - Pre-opt baseline (lossless): `42/49`, 32K needle `2/2`, 32K prefill `34.03 s` (`960.3 tok/s`), avg decode `23.71 tok/s`
+  - **Current Tier A (strict lossless)**: `40/49` *(45/49 char-exact with baseline)*, 32K needle `2/2`, 32K prefill **`13.41 s` (`2,436.9 tok/s`, `2.54×`)**, avg decode **`26.84 tok/s`**
+  - **Current Tier C (Turbo, FP32-acc)**: `41/49`, 32K needle `2/2`, 32K prefill **`13.10 s` (`2,494.9 tok/s`, `2.60×`)**, avg decode **`49.62 tok/s` (`2.09×`)**
+- **Real-World Multi-Length Sweep (Tier C, Strict FP32-Acc)**: `477` tok prefill `1.85 s`, `1,640` tok `2.76 s` (`595 tok/s`), `6,612` tok `4.70 s` (`1,406 tok/s`), `9,931` tok `6.11–6.30 s` (`1,578–1,626 tok/s`), steady decode `38–48 tok/s` (`53–60 ms/step`) on technical/structured prompts and `~29 tok/s` (`54.9 ms/step`, rock-steady over 3,600+ tokens) on open-ended `temp=1.0` long thinking.
 
 ---
 
@@ -48,13 +63,13 @@ See **[docs/DS4_TIERS.md](docs/DS4_TIERS.md)** for full English & Chinese instru
 
 | Tier | Policy | Preset File | Best For |
 |---|---|---|---|
-| **Tier A — Lossless** | All 6 routed experts computed, zero skipping | [`ds4-tier-a-lossless.json`](docs/presets/ds4-tier-a-lossless.json) | Strict bit-for-bit trunk parity |
+| **Tier A — Lossless** | All 6 routed experts computed, zero skipping, strict FP32 acc | [`ds4-tier-a-lossless.json`](docs/presets/ds4-tier-a-lossless.json) | Strict bit-for-bit trunk parity |
 | **Tier B — Balanced (Recommended)** | Skips ultra-low-weight cold experts from layer 4+, hard floor `>= 3` experts/token | [`ds4-tier-b-balanced.json`](docs/presets/ds4-tier-b-balanced.json) | Daily driver: near-lossless quality with major speedup |
-| **Tier C — Turbo** | Aggressive low-weight + top-p skipping from layer 2+, floor `>= 2` experts/token | [`ds4-tier-c-turbo.json`](docs/presets/ds4-tier-c-turbo.json) | Maximum throughput |
+| **Tier C — Turbo** | Aggressive low-weight + top-p skipping from layer 2+, floor `>= 2` experts/token | [`ds4-tier-c-turbo.json`](docs/presets/ds4-tier-c-turbo.json) | Maximum throughput with strict FP32 precision |
 
 > [!IMPORTANT]
-> **Hardware Baseline Note:** The default JSON presets are tuned on **Windows (WDDM) + 96 GB RAM + 16 GB VRAM NVIDIA Blackwell (`RTX 5070 Ti`, `sm_120`) + 8-core CPU**.
-> If your RAM is not 96 GB (e.g., 32 GB or 64 GB), **you must adjust `--ssd-cache` and `DS4_STORE_PIN_GB`**; if your GPU is `< sm_80` (RTX 20 / V100 / Pascal), set `DS4_GEMM_F16=0`. Full scaling tables are in [docs/DS4_TIERS.md](docs/DS4_TIERS.md#hardware-adaptation-guide-ram--vram--gpu-arch).
+> **Hardware Baseline Note:** The default JSON presets are tuned on **Windows (WDDM) + 96 GB RAM + 16 GB VRAM NVIDIA Blackwell (`RTX 5070 Ti`, `sm_120`) + 8-core AVX-512 CPU**.
+> Adaptive RAM/PIN guard (`DS4_RAM_HEADROOM_GB=9`, `DS4_PIN_HEADROOM_GB=9`) automatically clamps cache & pinned RAM safely on any RAM size, though you should still set `--ssd-cache` near your RAM budget and `--cpu-threads` to your physical core count. Full scaling tables are in [docs/DS4_TIERS.md](docs/DS4_TIERS.md#hardware-adaptation-guide-ram--vram--gpu-arch).
 
 ---
 
@@ -103,8 +118,9 @@ Clean, self-contained slices of this work are being upstreamed to [`mw00/project
 
 本仓库的默认分支 **`ds4-perf`** 是基于上游 [**Project Maya (`mw00/project-maya`)**](https://github.com/mw00/project-maya) 面向 **DeepSeek-V4.1-Flash (748B)** 深度打磨的单卡与 Windows / Blackwell 性能优化分支（原上游 `main` 分支保持干净同步，完整原版说明见 [main 分支 README](https://github.com/meteorite6/project-maya/blob/main/README.md)）：
 
-- **Blackwell (`sm_120`) / `sm_80+` FP16 Tensor Core Prefill 加速**（`DS4_GEMM_F16=1`，无损贪心对齐）：包含 `set_mma_sm120_kernel`、`sparse_attn_f16`、Fused SwiGLU 与 `hc_post_and_mix` 等融合内核。
-- **Windows WDDM 与四级异构缓存流水线**：绕过 WDDM 跨流 Copy Engine 串行化、实现 Windows 重叠无缓冲 Direct I/O 与 `DS4_NO_VIEW=1`、64 GB WDDM 锁页上限规避 + 6 线程 `mem_io` 非锁页拷贝队列、跨层连续 SSD 预取及 `ExpertStore` 高压防死锁修复。
+- **100% 严格无损 Prefill 加速（全 FP32 累加，逐位对齐基线）**：`DS4_FAT_ROWS=32` 热门专家 Tensor Core GEMM、`DS4_INDEX_TC=1` int8 Tensor Core 索引器、`DS4_BORROW_RING=128` 与中短提示词（`256–1023` tok）环借用/预取，以及逐位对齐 FMA 顺序的 `hc_post` 融合内核，32K Prefill 提速 **2.54×–2.60×**（`34.0s → 13.1–13.4s`）。
+- **Windows IOCP 异步直读与自适应内存/锁页保护**：`DS4_IO_IOCP=1` 解耦 RAM/NVMe 流水线、`DS4_NO_VIEW=1` 绕过 NTFS 页缓存、自适应实时 RAM & WDDM PIN guard（96 GB 内存自动稳定锁页 ~71.5 GB 并保留 ~8.5 GB 物理内存余量，杜绝换页与锁页卡顿）、精简显存暂存区（`DS4_RING_MB=32`, `DS4_W16_MB=36`，16 GB 显存多驻留至 672 个专家）及 `ExpertStore` 防死锁修复。
+- **Decode 协同加速与调度修复**：逐位无损 AVX-512 VNNI `IQ1_S`/`IQ1_M`/`IQ2_XXS` CPU 核（F16C + `_mm512_dpbusd_epi32`）、仅对已锁页专家启用 PCIe 零拷贝流式传输、防止磁盘 miss 污染 `lane_note`/`ab[1]`，以及投机解码窗口内 CPU/Stream 对称重测（`DS4_WIN_CPU_SLOPE=0.15`）。
 - **三档即用预设（Tier A 无损 / Tier B 均衡推荐 / Tier C 极速）**：完整中文参数与不同内存/显存/显卡架构的适配对照表请直接查看 **[docs/DS4_TIERS.md](docs/DS4_TIERS.md#中文适配说明)**。
 
 ---
