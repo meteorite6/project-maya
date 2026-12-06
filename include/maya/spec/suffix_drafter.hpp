@@ -47,7 +47,10 @@ private:
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;
     size_t mask_ = 0;
+    size_t max_cap_ = 0;
+    size_t used_ = 0;
     int last_match_ = 0;
+    void grow_table();
 };
 
 }  // namespace maya::spec
