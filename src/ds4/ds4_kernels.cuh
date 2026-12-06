@@ -82,14 +82,21 @@ void hc_mix_split(const float* h, const float* fn, int hcdim, int n_mix, int T, 
                   const float* scale, const float* base, int hc, int iters, float hc_eps, float* pre, float* post,
                   float* comb, cudaStream_t s);
 /// x[t][e] = sum_s mix[t][s] h[t][s][e], then x = rmsnorm(x) * w (w null: no norm).
+/// If x16 != nullptr, also writes FP16-rounded rows into x16[t][e] in the same pass.
 void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int hc, int T, float eps, float* x,
-                 cudaStream_t s);
+                 cudaStream_t s, uint16_t* x16 = nullptr);
 /// out[t][k][e] = post[t][k] y[t][e] + sum_j comb[t][j][k] res[t][j][e]  (out must not alias res).
 void hc_post(const float* y, const float* res, const float* post, const float* comb, int dim, int hc, int T,
              float* out, cudaStream_t s);
 /// hc_post with out = res (h), the same arithmetic: a chunk keeps one copy of its streams.
 void hc_post_inplace(const float* y, float* h, const float* post, const float* comb, int dim, int hc, int T,
                      cudaStream_t s);
+/// Fused hc_post_inplace + hc_mix (dot with fn + RMS scale) in a single pass over h (hc==4, dim%128==0).
+/// Returns false if unsupported shape (caller falls back to hc_post_inplace + hc_mix_chunk).
+bool hc_post_and_mix(const float* y, float* h, const float* post, const float* comb, const float* fn, int dim, int hc,
+                     int T, float eps, float* mixes, cudaStream_t s);
+/// Widen BF16 array to FP32 (e.g. router weights for cublasSgemm).
+void bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
 /// (DS4_HC_FUSE) a decoded token's hc_split and hc_pre_norm (T 1, hc 4) in one launch - they share nothing, the norm
 /// reading the lagged mix (the split before this one's) - each block its old kernel's code: the split of mixes into
 /// pre / post / comb (pre_copy set: the 8 pre slots there too, the values for k < hc and pre's own bits for the rest,
@@ -135,10 +142,10 @@ void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float*
 void gemv_f16(const uint16_t* W, const float* x, int n, int k, int T, float alpha, float* y, cudaStream_t s);
 /// The same for T activations x[t] = x + t ldx into y + t ldy, each weight read once for all of them; each output is
 /// gemv_f16's bit for bit.
-#if defined(MAYA_USE_HIP)
-/// (DS4_PROMPT_F16) rows of n values an FP16-out GEMM left as FP16 at the start of each FP32 row (ldy floats apart), widened
+/// (DS4_PROMPT_F16 / DS4_GEMM_F16) rows of n values an FP16-out GEMM left as FP16 at the start of each FP32 row (ldy floats apart), widened
 /// in place (exact); count_bad: the values that are not finite counted (widen_bad_take, the current device)
 void widen_rows_f16(float* y, int n, size_t ldy, int rows, cudaStream_t s, int count_bad = 0);
+#if defined(MAYA_USE_HIP)
 unsigned long long widen_bad_take();
 #endif
 void gemv_f16_rows(const uint16_t* W, const float* x, size_t ldx, int n, int k, int T, float alpha, float* y, size_t ldy,
@@ -272,6 +279,13 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr,
                  const Finish* fin = nullptr, bool* fin_done = nullptr);
+/// Blackwell sm_120 (sm_80+) 190-TF FP16-accum sparse attention reading packed FP16 q16 directly.
+/// When o16 != nullptr and freqs != nullptr (rd=64), fuses inverse-RoPE + FP8-round directly into packed FP16 o16 (zero c.o traffic!).
+bool sparse_attn_f16(const uint16_t* q16, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
+                     const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
+                     uint16_t* o16 = nullptr, const float* freqs = nullptr, int rd = 0);
+/// In-place RoPE on only the last `rd` dimensions of packed FP16 Q [T][heads][hd] (24x less memory traffic than widen + finish).
+void rope_q_f16_inplace(uint16_t* q16, int T, int heads, int hd, int rd, int pos, const float* freqs, cudaStream_t s);
 /// (fin, DS4_FIN_FOLD: the few-queries path's plain kernel applies finish(out vectors, fin) in the same launch and sets
 /// *fin_done; elsewhere *fin_done stays false and the caller runs finish)
 /// Whether sparse_attn (kKvFp4, heads_per_block 0) takes T queries through the few-queries path: the selected rows
@@ -492,6 +506,9 @@ void moe_combine_x(long long* acc, const float* y, const int* pos, const float* 
 void moe_x_finish(float* acc, const long long* acc64, size_t n, cudaStream_t s);
 void moe_combine(float* acc, const float* y, const int* pos, const float* w, int T, int k, int r0, int r1, int dim,
                  cudaStream_t s);
+/// Same as moe_combine but reads packed FP16 y16 rows directly (halves c.y bandwidth, eliminates fat_down widen_rows_f16!)
+void moe_combine_f16(float* acc, const uint16_t* y16, const int* pos, const float* w, int T, int k, int r0, int r1,
+                     int dim, cudaStream_t s);
 /// rows[t][0] = 1, the rest 0 (the first layer's pre-mix: stream 0).
 void init_pre(float* pre, int T, cudaStream_t s);
 

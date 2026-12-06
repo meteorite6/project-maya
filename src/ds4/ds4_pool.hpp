@@ -207,10 +207,42 @@ public:
         if (n == 1) cv_.notify_one();
         else cv_.notify_all();
     }
+    void push_prefetch(const Job* jobs, int n) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (int i = 0; i < n; ++i) pq_.push_back(jobs[i]);
+        }
+        if (n == 1) cv_.notify_one();
+        else cv_.notify_all();
+    }
+    void clear_prefetch() {
+        std::deque<Job> dropped;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            dropped.swap(pq_);
+        }
+        for (const Job& j : dropped) {
+            if (j.bad != nullptr) j.bad->store(true, std::memory_order_release);
+            if (j.left != nullptr) j.left->fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
     void wait_any(int us) {
-        std::unique_lock<std::mutex> lk(done_mu_);
-        const uint64_t seen = done_;
-        done_cv_.wait_for(lk, std::chrono::microseconds(us), [&] { return done_ != seen; });
+        const uint64_t seen = done_.load(std::memory_order_acquire);
+        // Short spin avoids Windows condition_variable wakeup latency (~0.3-0.5 ms) when 12 NVMe threads complete every ~0.15 ms!
+        for (int s = 0; s < 256; ++s) {
+            if (done_.load(std::memory_order_acquire) != seen) return;
+#if defined(_MSC_VER)
+            _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#endif
+        }
+        waiters_.fetch_add(1, std::memory_order_acq_rel);
+        {
+            std::unique_lock<std::mutex> lk(done_mu_);
+            done_cv_.wait_for(lk, std::chrono::microseconds(us), [&] { return done_.load(std::memory_order_acquire) != seen; });
+        }
+        waiters_.fetch_sub(1, std::memory_order_acq_rel);
     }
     double busy_ms() const { return busy_us_.load(std::memory_order_relaxed) / 1000.0; }
     uint64_t direct_bytes() const { return direct_.load(std::memory_order_relaxed); }
@@ -223,10 +255,15 @@ private:
             Job j;
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return quit_ || !q_.empty(); });
-                if (quit_ && q_.empty()) return;
-                j = q_.front();
-                q_.pop_front();
+                cv_.wait(lk, [&] { return quit_ || !q_.empty() || !pq_.empty(); });
+                if (quit_ && q_.empty() && pq_.empty()) return;
+                if (!q_.empty()) {
+                    j = q_.front();
+                    q_.pop_front();
+                } else {
+                    j = pq_.front();
+                    pq_.pop_front();
+                }
             }
             const auto t0 = std::chrono::steady_clock::now();
             const uint64_t lead = j.off % os::kDirectAlign;
@@ -259,18 +296,19 @@ private:
                                std::memory_order_relaxed);
             if (!ok && j.bad != nullptr) j.bad->store(true, std::memory_order_release);
             if (j.left != nullptr) j.left->fetch_sub(1, std::memory_order_acq_rel);
-            {
+            done_.fetch_add(1, std::memory_order_release);
+            if (waiters_.load(std::memory_order_acquire) > 0) {
                 std::lock_guard<std::mutex> lk(done_mu_);
-                ++done_;
+                done_cv_.notify_all();
             }
-            done_cv_.notify_all();
         }
     }
     std::vector<std::thread> th_;
     std::mutex mu_, done_mu_;
     std::condition_variable cv_, done_cv_;
-    std::deque<Job> q_;
-    uint64_t done_ = 0;
+    std::deque<Job> q_, pq_;
+    std::atomic<uint64_t> done_{0};
+    std::atomic<int> waiters_{0};
     bool quit_ = false;
     std::atomic<uint64_t> busy_us_{0}, direct_{0}, buffered_{0}, device_{0};
 };

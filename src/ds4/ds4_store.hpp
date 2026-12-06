@@ -259,10 +259,22 @@ public:
         return true;
     }
 
-    void set_buf_fds(const std::vector<os::fd_t>& buf) {
-        std::lock_guard<std::mutex> lk(q_mu_);
-        files_.buf = buf;
+    /// Synchronously close every reader thread's cached per-thread file handles (e.g. before unmapping views on Windows
+    /// so the OS handle count drops to zero and NTFS tears down the mapped section).
+    void flush_handles() {
+        std::unique_lock<std::mutex> lk(q_mu_);
+        reopen_ack_ = 0;
         reopen_gen_.fetch_add(1, std::memory_order_release);
+        q_cv_.notify_all();
+        reopen_cv_.wait(lk, [&] { return reopen_ack_ >= th_.size(); });
+    }
+    void set_buf_fds(const std::vector<os::fd_t>& buf, const std::vector<os::fd_t>& direct = {}) {
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            files_.buf = buf;
+            if (!direct.empty()) files_.direct = direct;
+        }
+        flush_handles();
     }
     size_t slot_bytes() const { return slot_bytes_; }
     size_t budget_bytes() const { return budget_bytes_; }
@@ -666,9 +678,31 @@ public:
         if (sp.dev_base == nullptr) return 0ull;
         return (uint64_t) (sp.dev_base + classes_[(size_t) sp.cls].tr[r] + lead(sp.layer, sp.e, r));
     }
+    bool is_pinned_slot(int s) const {
+        return s >= 0 && slots_[(size_t) s].dev_base != nullptr;
+    }
     void unpin(int s) {
         std::lock_guard<std::mutex> lk(mu_);
         if (slots_[(size_t) s].pin > 0) --slots_[(size_t) s].pin;
+    }
+    /// Snapshot which experts of `layer` are ready in the store (one lock for the whole layer).
+    void has_layer(int layer, std::vector<uint8_t>& out) const {
+        if (!covers(layer)) {
+            out.clear();
+            return;
+        }
+        const int ne = geo_[(size_t) layer].n_exp;
+        out.assign((size_t) ne, 0);
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto& w = where_[(size_t) layer];
+        for (int e = 0; e < ne; ++e) {
+            const int s = w[(size_t) e];
+            if (s < 0) continue;
+            const Slot& sp = slots_[(size_t) s];
+            if (sp.state == kReady ||
+                (sp.state == kLoading && sp.left.load(std::memory_order_acquire) == 0 && !sp.bad.load(std::memory_order_acquire)))
+                out[(size_t) e] = sp.dev_base != nullptr ? 2 : 1;
+        }
     }
     /// (layer, e) here and read now (no pin: the answer may change at once - for estimates)
     bool has(int layer, int e) const {
@@ -1067,18 +1101,24 @@ private:
             Job j;
             {
                 std::unique_lock<std::mutex> lk(q_mu_);
-                q_cv_.wait(lk, [&] { return quit_ || !demand_q_.empty() || !guess_q_.empty(); });
+                q_cv_.wait(lk, [&] {
+                    return quit_ || reopen_gen_.load(std::memory_order_acquire) != my_gen || !demand_q_.empty() || !guess_q_.empty();
+                });
+                const uint32_t g = reopen_gen_.load(std::memory_order_acquire);
+                if (g != my_gen) {
+                    lk.unlock();
+                    for (os::fd_t f : own) os::close_fd(f);
+                    own.clear();
+                    tried.clear();
+                    my_gen = g;
+                    lk.lock();
+                    if (++reopen_ack_ >= th_.size()) reopen_cv_.notify_all();
+                    continue;
+                }
                 if (quit_) break;
                 std::deque<Job>& q = !demand_q_.empty() ? demand_q_ : guess_q_;
                 j = q.front();
                 q.pop_front();
-            }
-            const uint32_t g = reopen_gen_.load(std::memory_order_acquire);
-            if (g != my_gen) {
-                for (os::fd_t f : own) os::close_fd(f);
-                own.clear();
-                tried.clear();
-                my_gen = g;
             }
             if (cfg_.before_read) cfg_.before_read(ReadNote{j.layer, j.e, j.r, j.guess, j.dst, j.off, j.len});
             const bool ok = read(j, own, tried);
@@ -1119,6 +1159,8 @@ private:
     uint64_t done_ = 0;
     std::unique_ptr<std::atomic<bool>[]> no_direct_;   // [file]: unbuffered reads fail there
     std::atomic<uint32_t> reopen_gen_{0};
+    size_t reopen_ack_ = 0;
+    std::condition_variable reopen_cv_;
     std::vector<std::thread> th_;
     std::mutex w_mu_;   // (watch_every's thread)
     std::condition_variable w_cv_;

@@ -2123,7 +2123,7 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
     check("set_gate_up");
 }
 
-void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s) {
+void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s, uint16_t* y16) {
     if (sa.n_exp <= 0 || sa.max_rows <= 0) return;
     if (!mx_geometry("set_down", 1, sa.n_embd, sa.n_ff)) return;
     if (!mx_role(sa.lay, false)) {   // a low-bit down: ds4_iq's sets
@@ -2133,6 +2133,7 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
         q.xh = h16;
         q.ldx = ldh;
         q.y = y;
+        q.y16 = y16;
         q.ldo = ldy;
         q.tg = ia.tg;
         q.td = ia.td;

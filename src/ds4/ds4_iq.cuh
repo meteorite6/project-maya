@@ -98,6 +98,7 @@ struct SetArgs {
     int ldx = 0;
     uint16_t* h = nullptr;
     float* y = nullptr;
+    uint16_t* y16 = nullptr;   // optional packed FP16 down output (ldo halves apart; halves c.y traffic!)
     int ldo = 0;
     int tg = 0, td = 0;
     int skip_le = 0;   // (the tiles) the experts of at most this many rows are left out: the light kernels took them
@@ -139,10 +140,16 @@ bool set_down(const SetArgs& a, cudaStream_t s);
 /// apart - as FP16 rows (ldd apart), the values the tensor-core tiles multiply (their loader's, rounded to FP16 the same
 /// way), for the caller's GEMM: the tiles decode an expert's weights again for every 64 of its rows.
 bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, cudaStream_t s);
+/// Decode two n x k weight matrices (e.g. gate & up) back-to-back into dst[0..n) and dst[n..2n) in one launch.
+bool f16_rows_pair(int type, const uint8_t* w0, const uint8_t* w1, int k, int n, uint16_t* dst, int ldd, cudaStream_t s);
 /// dst[r] = x[idx[r]] for r < n (FP16 rows of k values; x ldx apart, dst k apart)
 void gather_f16(const uint16_t* x, int ldx, const int* idx, int n, int k, uint16_t* dst, cudaStream_t s);
 /// h[r][c] = FP16 of the tiles' clamped SwiGLU of gu[r][c] (gate) and gu[r][ff + c] (up), F32 rows ld apart
 void swiglu_f16(const float* gu, int ld, int n, int ff, float limit, uint16_t* h, int ldh, cudaStream_t s);
+/// Same as swiglu_f16 but reads packed FP16 gu16 rows (ld16 halves apart) directly (eliminates widen_rows_f16!)
+void swiglu_h16_to_h16(const uint16_t* gu16, int ld16, int n, int ff, float limit, uint16_t* h, int ldh, cudaStream_t s);
+/// Shared-expert fused SwiGLU directly from two packed FP16 matrices g16, u16 -> FP16 h16 (n elements)
+void swiglu_h16_pair_to_h16(const uint16_t* g16, const uint16_t* u16, int n, float limit, uint16_t* h16, cudaStream_t s);
 /// The light form alone (the set's experts of at most 16 rows; the others untouched), for any of these types and MXFP4
 /// (tg / td 39: ds4_gguf.cu's experts): false (nothing launched) when it is switched off - the caller's tiles take every
 /// expert then; true: they take those of more rows (skip_le 16).
