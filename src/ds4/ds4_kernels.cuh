@@ -283,7 +283,8 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 /// When o16 != nullptr and freqs != nullptr (rd=64), fuses inverse-RoPE + FP8-round directly into packed FP16 o16 (zero c.o traffic!).
 bool sparse_attn_f16(const uint16_t* q16, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                      const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
-                     uint16_t* o16 = nullptr, const float* freqs = nullptr, int rd = 0);
+                     uint16_t* o16 = nullptr, const float* freqs = nullptr, int rd = 0,
+                     uint8_t* o8 = nullptr, bool* o8_done = nullptr);
 /// In-place RoPE on only the last `rd` dimensions of packed FP16 Q [T][heads][hd] (24x less memory traffic than widen + finish).
 void rope_q_f16_inplace(uint16_t* q16, int T, int heads, int hd, int rd, int pos, const float* freqs, cudaStream_t s);
 /// (fin, DS4_FIN_FOLD: the few-queries path's plain kernel applies finish(out vectors, fin) in the same launch and sets
@@ -376,6 +377,8 @@ void engram_dequant(const uint8_t* rows, const uint8_t* scales, int n, int hd, f
 /// T tokens -> out F32 [T * cols][hd].
 void engram_dequant_tok(const uint8_t* src, size_t per, int cols, int T, int hd, float* out, cudaStream_t s,
                         int fmt = 0);
+void engram_dequant_tok_f16(const uint8_t* src, size_t per, int cols, int T, int hd, uint16_t* out, cudaStream_t s,
+                            int fmt = 0);
 /// h[t][k] += gate[t][k] * value[t] with the gate from the normalized dot of h[t][k] * w[k] * key[t][k]
 /// (kv[t] = [key hc x dim | value dim]).
 void engram_gate(float* h, const float* kv, const float* w, int hc, int dim, int T, float eps, cudaStream_t s);

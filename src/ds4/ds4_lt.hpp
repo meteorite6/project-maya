@@ -34,4 +34,32 @@ void set_store(const char* path, const char* setting = nullptr);
 /// Whether this build has hipBLASLt (an AMD build with it; DS4_LT=0 counts as without).
 bool available();
 
+/// CUDA sm_89+/sm_120 FP8 E4M3 dense GEMM support via cublasLt (gated by DS4_DENSE_FP8).
+/// Bitmask: bit0=gemm(), bit1=shared s1/s3, bit2=wq_b, bit3=wo_a, bit4=eg_wkv (DS4_DENSE_FP8=1 enables all 0x1F).
+int fp8_dense_mask();
+
+/// Per-device device-memory scale slot (2 floats: [0]=scale for cublasLt, [1]=amax scratch). slot in [0..31].
+float* fp8_scale_slot(int slot);
+
+/// Per-device constant float scale on device (e.g. 0.5f for fused o8 output from sparse_attn_fp8).
+float* fp8_const_scale(float val, void* stream);
+
+/// Quantize FP16 [rows][cols] (stride lds) -> FP8 E4M3 [rows][cols] (stride ldd) with per-tensor scale in d_slot[0].
+void fp8_quant_f16(const uint16_t* src, int rows, int cols, int lds,
+                   uint8_t* dst, int ldd, float* d_slot, void* stream);
+
+/// FP8 E4M3 GEMM via cublasLt: Y[rows][n] (ldy, out_f16 ? FP16 : FP32) = X[rows][k] (ldx) @ W[n][k]^T (ldw).
+bool fp8_gemm(void* stream, const uint8_t* W, int ldw, const float* d_w_scale,
+              const uint8_t* X, int ldx, const float* d_x_scale,
+              void* Y, int ldy, bool out_f16, int n, int rows, int k,
+              void* ws, size_t ws_bytes);
+
+/// Strided-batched FP8 E4M3 GEMM via cublasLt (for wo_a: batch=OG slices).
+bool fp8_gemm_strided_batched(void* stream,
+                              const uint8_t* W, int ldw, long long strideW, const float* d_w_scale,
+                              const uint8_t* X, int ldx, long long strideX, const float* d_x_scale,
+                              void* Y, int ldy, long long strideY, bool out_f16,
+                              int n, int rows, int k, int batch,
+                              void* ws, size_t ws_bytes);
+
 }  // namespace maya::ds4::lt

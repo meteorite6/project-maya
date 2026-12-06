@@ -2059,7 +2059,7 @@ iq::SetArgs iq_set(const x3::SetArgs& sa) {   // a set as ds4_iq's arguments (th
 }  // namespace
 
 void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
-                 cudaStream_t s, const uint16_t* x16) {
+                 cudaStream_t s, const uint16_t* x16, const uint8_t* x8, const float* x8_sc) {
     if (sa.n_exp <= 0 || sa.max_rows <= 0) return;
     if (!mx_geometry("set_gate_up", 1, sa.n_embd, sa.n_ff)) return;
     if (!mx_role(sa.lay, true)) {   // a low-bit gate / up: ds4_iq's sets
@@ -2068,6 +2068,8 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
         iq::SetArgs q = iq_set(sa);
         q.xf = x;
         q.xh = x16;   // (the tensor-core tiles' FP16 rows; the light kernels keep xf)
+        q.x8 = x8;
+        q.x8_sc = x8_sc;
         q.idx = row_idx;
         q.ldx = ldx;
         q.h = h16;
@@ -2123,7 +2125,8 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
     check("set_gate_up");
 }
 
-void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s, uint16_t* y16) {
+void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s, uint16_t* y16,
+              const uint8_t* h8, const float* h8_sc) {
     if (sa.n_exp <= 0 || sa.max_rows <= 0) return;
     if (!mx_geometry("set_down", 1, sa.n_embd, sa.n_ff)) return;
     if (!mx_role(sa.lay, false)) {   // a low-bit down: ds4_iq's sets
@@ -2131,6 +2134,8 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
         if (!iq_args(sa.lay, sa.n_embd, sa.n_ff, sa.limit, ia, "set_down", false)) return;
         iq::SetArgs q = iq_set(sa);
         q.xh = h16;
+        q.x8 = h8;
+        q.x8_sc = h8_sc;
         q.ldx = ldh;
         q.y = y;
         q.y16 = y16;

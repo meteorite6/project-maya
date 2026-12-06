@@ -98,9 +98,10 @@ void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s)
 void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
 bool win_experts(const x3::WinArgs& a, cudaStream_t s);
 void set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
-                 cudaStream_t s, const uint16_t* x16 = nullptr);   // (x16: x's rows_f16, ldx apart - the low-bit tiles read it)
+                 cudaStream_t s, const uint16_t* x16 = nullptr, const uint8_t* x8 = nullptr,
+                 const float* x8_sc = nullptr);   // (x16: x's rows_f16, ldx apart; x8/x8_sc: optional FP8 E4M3 rows)
 void set_down(const x3::SetArgs& a, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s,
-              uint16_t* y16 = nullptr);
+              uint16_t* y16 = nullptr, const uint8_t* h8 = nullptr, const float* h8_sc = nullptr);
 
 /// (tests) rows of k values (k % 256 == 0, rows k apart) rounded as the CPU lane rounds a low-bit expert's activations
 /// (ggml's Q8_K): q[r][k] int8 and d[r][k / 32] (each 256's scale in its eight 32-blocks) - what the low-bit experts'

@@ -107,7 +107,10 @@ struct SetArgs {
     int act = kActSwiglu;      // the activation (Args::act)
     int tu = 0;                // the up's type when it is not the gate's (0: tg; any act) - two passes, as Args::tu
     float* graw = nullptr;     // ... the gate's F32 sums between them: [local rows][n_ff] (the caller's scratch)
+    const uint8_t* x8 = nullptr;   // optional FP8 E4M3 quantized activations (per-row scaled)
+    const float* x8_sc = nullptr;  // per-row FP8 scale [row]
 };
+void quant_f16_to_fp8(const uint16_t* src, int rows, int k, uint8_t* dst, float* sc, cudaStream_t s);
 #if defined(MAYA_USE_HIP)
 // Host metadata for a prompt set, valid only within this scope; nested calls restore their caller's metadata.
 // Keeping it here leaves the shared EXL3/GGUF SetArgs ABI unchanged.

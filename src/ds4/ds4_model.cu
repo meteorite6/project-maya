@@ -1117,6 +1117,8 @@ struct Layer {
     // (DS4_LENT_RAM_GB) expert -> its slot in the lent copies' arena (Impl::lc_arena), -1: none; empty: none yet
     std::vector<int> lent_copy;
     std::vector<int> last_picks;                // the picks of a run's last rows through the layer, kPicks a row (warm_after)
+    int* last_picks_pin = nullptr;              // pinned D2H staging for last_picks (avoids 40x pageable stream sync!)
+    int last_picks_w = 0;                       // rows copied into last_picks_pin for the last run
     std::array<uint8_t*, 4> spare_host = {nullptr, nullptr, nullptr, nullptr};
     std::vector<float> heat;
     std::vector<int> cpu_hits;                  // CPU-lane experts used since the cache last looked
@@ -6280,13 +6282,42 @@ struct Model::Impl {
 #endif
     // y[r][c] = x16[r] . W[:, c] (+ beta y) for r < rows: W reconstructed to FP16 in whole 128-column blocks, cuBLAS
     bool gemm(Dev& d, Chunk& c, const x3::Mat& m, const uint16_t* x16, int ldx, int rows, float* y, int ldy, float beta,
-              std::string& err) {
+              std::string& err, bool allow_w16_attn = true) {
         if (rows <= 0) return true;
         const int cols = std::max(128, (int) std::min<size_t>((size_t) m.n, c.w16_elems / (size_t) m.k) / 128 * 128);
+        const size_t ws_bytes = 8ULL << 20;
+        const size_t x8_bytes = align256((size_t) rows * (size_t) m.k);
+        const size_t w8_bytes = align256((size_t) std::min(cols, m.n) * (size_t) m.k);
+        float* sc_w = nullptr;
+        float* sc_x = nullptr;
+        uint8_t* x8 = nullptr;
+        uint8_t* w8 = nullptr;
+        void* fp8_ws = nullptr;
+        bool use_fp8 = allow_w16_attn && (lt::fp8_dense_mask() & 1) != 0 && beta == 0.0f && rows >= 64 &&
+                       (m.k & 15) == 0 && (m.n & 15) == 0 && (ldx & 7) == 0 && c.w16_attn != nullptr &&
+                       x8_bytes + w8_bytes + ws_bytes <= c.w16_attn_elems * 2;
+        if (use_fp8) {
+            sc_w = lt::fp8_scale_slot(0);
+            sc_x = lt::fp8_scale_slot(1);
+            if (sc_w == nullptr || sc_x == nullptr) {
+                use_fp8 = false;
+            } else {
+                uint8_t* base8 = reinterpret_cast<uint8_t*>(c.w16_attn);
+                x8 = base8;
+                w8 = base8 + x8_bytes;
+                fp8_ws = base8 + x8_bytes + w8_bytes;
+                lt::fp8_quant_f16(x16, rows, m.k, ldx, x8, m.k, sc_x, d.st);
+            }
+        }
         for (int c0 = 0; c0 < m.n; c0 += cols) {
             const int nc = std::min(cols, m.n - c0);
             if (m.fmt != 0) gg::rows(nc == m.n ? m : gg::view(m, c0, nc), c.w16, false, d.st);   // (a GGUF's)
             else x3::reconstruct_rows(nc == m.n ? m : x3::view(m, c0, nc), c.w16, false, d.st);
+            if (use_fp8 && (nc & 15) == 0) {
+                lt::fp8_quant_f16(c.w16, nc, m.k, m.k, w8, m.k, sc_w, d.st);
+                if (lt::fp8_gemm(d.st, w8, m.k, sc_w, x8, m.k, sc_x, y + c0, ldy, false, nc, rows, m.k, fp8_ws, ws_bytes))
+                    continue;
+            }
 #if defined(MAYA_USE_HIP)
             if (beta == 0.0f && prompt_f16(d)) {   // (FP16 written at the start of each FP32 row: 2 ldy halves apart)
                 const float one16 = 1.0f;
@@ -7305,11 +7336,12 @@ struct Model::Impl {
         static const double waste = std::getenv("DS4_SPEC_WASTE") ? std::atof(std::getenv("DS4_SPEC_WASTE")) : 0.20;
         const bool early = c.spec_dyn > 0 && (c.it_spec < 2u * (uint64_t) c.ring_n ||
                                               (double) c.it_spec_unused <= waste * (double) c.it_spec);
-        // When use_pre is active, flow_spec focuses ONLY on RAM-store pre-DMA into the wide 96-slot borrowed c.ring
-        // during attention + shared expert (zero SSD waste, zero head-of-line blocking!).
-        std::vector<std::pair<double, int>> cand_ssd, cand_ram_pin, cand_ram_unpin;
+        // When use_pre is active, flow_spec pre-DMAs BOTH RAM-store experts AND already-landed pre_stage SSD experts
+        // into the wide borrowed c.ring during attention + shared expert (zero SSD waste, zero head-of-line blocking!).
+        std::vector<std::pair<double, int>> cand_ssd, cand_ram_pin, cand_pre_ready, cand_ram_unpin;
         const double ssd_q = std::getenv("DS4_SPEC_SSD_Q") ? std::atof(std::getenv("DS4_SPEC_SSD_Q")) : 0.999;
-        const double ram_spec_q = (std::getenv("DS4_SPEC_Q") == nullptr && T >= 2048) ? 0.90 : spec_q;
+        const double ram_spec_q = (std::getenv("DS4_SPEC_Q") == nullptr && T >= 2048) ? 0.95 : spec_q;
+        const auto* pm_il = (use_pre && il >= 0 && il < (int) c.pre_map.size()) ? &c.pre_map[(size_t) il] : nullptr;
         for (int e : l.host_list) {
             if (!early) break;
             const double p = sum > 0 ? pr[e] / sum : 0.0;
@@ -7319,6 +7351,13 @@ struct Model::Impl {
                     if (in_sto[(size_t) e] == 2) cand_ram_pin.push_back({q, e});
                     else cand_ram_unpin.push_back({q, e});
                 }
+            } else if (pm_il != nullptr && (size_t) e < pm_il->size()) {
+                const int ps = (*pm_il)[(size_t) e];
+                // Already landed in pinned c.pre_stage host RAM: 0-us DMA during attention!
+                if (ps >= 0 && !c.pre_claimed[(size_t) ps] &&
+                    c.pre_left[(size_t) ps].load(std::memory_order_acquire) == 0 && q >= ram_spec_q && ram_spec_q <= 1.0) {
+                    cand_pre_ready.push_back({q, e});
+                }
             } else if (!use_pre) {
                 if (q >= ssd_q && ssd_q <= 1.0) cand_ssd.push_back({q, e});
             }
@@ -7326,17 +7365,22 @@ struct Model::Impl {
         auto by_q = [](const std::pair<double, int>& a, const std::pair<double, int>& b) { return a.first > b.first; };
         std::stable_sort(cand_ssd.begin(), cand_ssd.end(), by_q);
         std::stable_sort(cand_ram_pin.begin(), cand_ram_pin.end(), by_q);
+        std::stable_sort(cand_pre_ready.begin(), cand_pre_ready.end(), by_q);
         std::stable_sort(cand_ram_unpin.begin(), cand_ram_unpin.end(), by_q);
         const size_t ssd_cap = use_sto ? std::min<size_t>((size_t) (c.S / 2), (size_t) c.spec_dyn)
                                        : (size_t) (c.S + c.ring_n);
         if (cand_ssd.size() > ssd_cap) cand_ssd.resize(ssd_cap);
-        // Pre-DMA top likely PINNED RAM-store experts first (zero mem_io head-of-line blocking!), then unpinned if room
+        // Pre-DMA top likely PINNED RAM-store & ready pre_stage experts first (zero head-of-line blocking!), then unpinned
         const size_t ram_cap = (use_sto && T >= 1024 && c.ring_n >= 32)
                                    ? std::min<size_t>((size_t) (c.ring_n - std::min<int>(c.ring_n / 4, 16)),
                                                       (size_t) (T >= 2048 ? 112 : 48))
                                    : 0;
         cand.reserve(ram_cap + cand_ssd.size());
         for (const auto& x : cand_ram_pin) {
+            if (cand.size() >= ram_cap) break;
+            cand.push_back(x);
+        }
+        for (const auto& x : cand_pre_ready) {
             if (cand.size() >= ram_cap) break;
             cand.push_back(x);
         }
@@ -7865,10 +7909,22 @@ struct Model::Impl {
                                      (D & 3) == 0 && l.k_exp <= kPicks &&
                                      (((uintptr_t) c.acc | (uintptr_t) c.y) & 15) == 0;
                 uint16_t* y16_ptr = use_y16 ? reinterpret_cast<uint16_t*>(c.y) : nullptr;
+                static const int iq_fp8_env = std::getenv("DS4_IQ_FP8") ? std::atoi(std::getenv("DS4_IQ_FP8")) : 0;
+                const size_t sg_cap = (size_t) c.C * (size_t) FF * sizeof(float);
+                const size_t x8_off = (((size_t) T * (size_t) D) + 15u) & ~(size_t) 15u;
+                const bool has_x8 = iq_fp8_env > 0 && c.sg != nullptr && (D & 15) == 0 &&
+                                    x8_off + (size_t) T * sizeof(float) <= sg_cap;
+                const uint8_t* x8_ptr = has_x8 ? reinterpret_cast<const uint8_t*>(c.sg) : nullptr;
+                const float* x8_sc = has_x8 ? reinterpret_cast<const float*>(x8_ptr + x8_off) : nullptr;
+                const size_t h8_off = (((size_t) nrows * (size_t) FF) + 15u) & ~(size_t) 15u;
+                const bool has_h8 = iq_fp8_env > 0 && c.su != nullptr && (FF & 15) == 0 &&
+                                    h8_off + (size_t) nrows * sizeof(float) <= sg_cap;
+                uint8_t* h8_ptr = has_h8 ? reinterpret_cast<uint8_t*>(c.su) : nullptr;
+                float* h8_sc = has_h8 ? reinterpret_cast<float*>(h8_ptr + h8_off) : nullptr;
                 if (sa.lay.fmt == gg::kFmtMXFP4) {
                     if (sa.max_rows > 0)
                         if (!ep_r(c.ep_set_gu_ms, [&] {
-                                gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st, c.x16);
+                                gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st, c.x16, x8_ptr, x8_sc);
                                 return true;
                             }))
                             return false;
@@ -7883,7 +7939,10 @@ struct Model::Impl {
                             return false;
                     if (sa.max_rows > 0)
                         if (!ep_r(c.ep_set_dn_ms, [&] {
-                                gg::set_down(sa, c.h16, FF, c.y, D, d.st, y16_ptr);
+                                if (has_h8 && sa.max_rows > 16)
+                                    gg::iq::quant_f16_to_fp8(c.h16, nrows, FF, h8_ptr, h8_sc, d.st);
+                                gg::set_down(sa, c.h16, FF, c.y, D, d.st, y16_ptr, has_h8 ? h8_ptr : nullptr,
+                                             has_h8 ? h8_sc : nullptr);
                                 return true;
                             }))
                             return false;
@@ -20162,15 +20221,63 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(c.eg_rows, host, (size_t) T * per, cudaMemcpyHostToDevice, s));
             CK(cudaEventRecord(c.eg_ev[slot], s));
             const bool eg_pre = T > 256 && (size_t) l.eg_wkv.n * (size_t) l.eg_wkv.k <= c.w16_elems;
-            if (eg_pre) {
+            const int eg_qn = l.eg_wkv.n / 4;
+            const size_t eg_q_elems = (size_t) eg_qn * (size_t) l.eg_wkv.k;
+            const size_t eg_q_pad = align256(eg_q_elems);
+            const size_t eg_x8_pad = align256((size_t) 256 * (size_t) l.eg_wkv.k);
+            const size_t eg_ws_bytes = 8ULL << 20;
+            bool eg_fp8 = !eg_pre && T > 256 && (lt::fp8_dense_mask() & 16) != 0 &&
+                          c.w16_attn != nullptr && c.o != nullptr &&
+                          (l.eg_wkv.k & 15) == 0 && (l.eg_wkv.n & 63) == 0 &&
+                          eg_q_elems <= c.w16_elems &&
+                          2 * eg_q_pad + eg_x8_pad + eg_ws_bytes <= c.w16_attn_elems * 2 &&
+                          2 * eg_q_pad <= (size_t) c.A * (size_t) HQ * sizeof(float) &&
+                          lt::fp8_scale_slot(9) != nullptr;
+            uint8_t* eg_w8[4] = {};
+            uint8_t* eg_x8 = nullptr;
+            void* eg_ws = nullptr;
+            if (eg_fp8) {
+                uint8_t* b_attn = reinterpret_cast<uint8_t*>(c.w16_attn);
+                uint8_t* b_o = reinterpret_cast<uint8_t*>(c.o);
+                eg_w8[0] = b_attn;
+                eg_w8[1] = b_attn + eg_q_pad;
+                eg_x8 = b_attn + 2 * eg_q_pad;
+                eg_ws = eg_x8 + eg_x8_pad;
+                eg_w8[2] = b_o;
+                eg_w8[3] = b_o + eg_q_pad;
+                for (int qi = 0; qi < 4; ++qi) {
+                    const x3::Mat v = l.eg_wkv.fmt != 0 ? gg::view(l.eg_wkv, qi * eg_qn, eg_qn)
+                                                        : x3::view(l.eg_wkv, qi * eg_qn, eg_qn);
+                    if (l.eg_wkv.fmt != 0) gg::rows(v, c.w16, false, s);
+                    else x3::reconstruct_rows(v, c.w16, false, s);
+                    lt::fp8_quant_f16(c.w16, eg_qn, l.eg_wkv.k, l.eg_wkv.k, eg_w8[qi], l.eg_wkv.k,
+                                      lt::fp8_scale_slot(6 + qi), s);
+                }
+            } else if (eg_pre) {
                 if (l.eg_wkv.fmt != 0) gg::rows(l.eg_wkv, c.w16, false, s);
                 else x3::reconstruct_rows(l.eg_wkv, c.w16, false, s);
             }
             for (int s0 = 0; s0 < T; s0 += 256) {
                 const int ns = std::min(256, T - s0);
-                engram_dequant_tok(c.eg_rows + (size_t) s0 * per, per, cols, ns, ehd, c.eg_x, s, (int) eg_q6k[(size_t) l.eg]);
-                x3::rows_f16(c.eg_x, cols * ehd, nullptr, ns, cols * ehd, c.eg_x16, s);
-                if (eg_pre) {
+                if (eg_pre || eg_fp8) {
+                    engram_dequant_tok_f16(c.eg_rows + (size_t) s0 * per, per, cols, ns, ehd, c.eg_x16, s,
+                                           (int) eg_q6k[(size_t) l.eg]);
+                } else {
+                    engram_dequant_tok(c.eg_rows + (size_t) s0 * per, per, cols, ns, ehd, c.eg_x, s,
+                                       (int) eg_q6k[(size_t) l.eg]);
+                    x3::rows_f16(c.eg_x, cols * ehd, nullptr, ns, cols * ehd, c.eg_x16, s);
+                }
+                if (eg_fp8) {
+                    float* sc_x = lt::fp8_scale_slot(1);
+                    lt::fp8_quant_f16(c.eg_x16, ns, l.eg_wkv.k, cols * ehd, eg_x8, l.eg_wkv.k, sc_x, s);
+                    bool ok = true;
+                    for (int qi = 0; qi < 4 && ok; ++qi)
+                        ok = lt::fp8_gemm(s, eg_w8[qi], l.eg_wkv.k, lt::fp8_scale_slot(6 + qi),
+                                          eg_x8, l.eg_wkv.k, sc_x, c.eg_kv + (size_t) qi * eg_qn,
+                                          (H + 1) * D, false, eg_qn, ns, l.eg_wkv.k, eg_ws, eg_ws_bytes);
+                    if (!ok && !gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv, (H + 1) * D, 0.0f, err, false))
+                        return false;
+                } else if (eg_pre) {
                     static const bool eg_f16 = std::getenv("DS4_GEMM_F16") != nullptr && std::atoi(std::getenv("DS4_GEMM_F16")) != 0;
                     const float one = 1.0f, zero = 0.0f;
                     if (eg_f16 && ns >= 64) {
@@ -20429,14 +20536,60 @@ struct Model::Impl {
         const bool attn_pre_deq = NHL > 0 && OG > 1 && c.w16_attn != nullptr && T > c.A &&
                                   l.wo_a[0].n == g.o_lora && l.wo_a[0].k == per_all &&
                                   wqb_elems + (size_t) OG * woa_one_all <= c.w16_attn_elems;
+        const size_t attn_ws_bytes = 8ULL << 20;
+        const size_t attn_cap = c.w16_attn_elems * 2;
+        bool wqb_fp8 = attn_pre_deq && (lt::fp8_dense_mask() & 4) != 0 &&
+                       wqb_elems <= c.w16_elems && (l.wq_b.k & 15) == 0 && (l.wq_b.n & 15) == 0 &&
+                       lt::fp8_scale_slot(5) != nullptr;
+        bool woa_fp8 = attn_pre_deq && (lt::fp8_dense_mask() & 8) != 0 &&
+                       (size_t) OG * woa_one_all <= c.w16_elems && (per_all & 15) == 0 && (g.o_lora & 15) == 0 &&
+                       (size_t) c.A * (size_t) HQ <= c.w16_elems * 2 &&
+                       lt::fp8_scale_slot(5) != nullptr;
+        uint8_t* wqb8_ptr = nullptr;
+        uint8_t* woa8_ptr = nullptr;
+        uint8_t* qr8_ptr = nullptr;
+        uint16_t* wqb16_ptr = c.w16_attn;
+        uint16_t* woa16_ptr = c.w16_attn + wqb_elems;
+        void* attn_ws = nullptr;
+        if (wqb_fp8 || woa_fp8) {
+            size_t off = 0;
+            uint8_t* base8 = reinterpret_cast<uint8_t*>(c.w16_attn);
+            if (wqb_fp8) { wqb8_ptr = base8 + off; off += align256(wqb_elems); }
+            else { wqb16_ptr = reinterpret_cast<uint16_t*>(base8 + off); off += align256(wqb_elems * 2); }
+            if (woa_fp8) { woa8_ptr = base8 + off; off += align256((size_t) OG * woa_one_all); }
+            else { woa16_ptr = reinterpret_cast<uint16_t*>(base8 + off); off += align256((size_t) OG * woa_one_all * 2); }
+            if (wqb_fp8) { qr8_ptr = base8 + off; off += align256((size_t) T * (size_t) g.q_lora); }
+            attn_ws = base8 + off;
+            off += attn_ws_bytes;
+            if (off > attn_cap) {
+                wqb_fp8 = woa_fp8 = false;
+                wqb16_ptr = c.w16_attn;
+                woa16_ptr = c.w16_attn + wqb_elems;
+            }
+        }
         if (attn_pre_deq) {
-            if (l.wq_b.fmt != 0) gg::rows(l.wq_b, c.w16_attn, false, s);
-            else x3::reconstruct_rows(l.wq_b, c.w16_attn, false, s);
-            uint16_t* woa_w = c.w16_attn + wqb_elems;
-            for (int gi = 0; gi < OG; ++gi) {
-                const x3::Mat& m = l.wo_a[gi];
-                if (m.fmt != 0) gg::rows(m, woa_w + (size_t) gi * woa_one_all, false, s);
-                else x3::reconstruct_rows(m, woa_w + (size_t) gi * woa_one_all, false, s);
+            if (wqb_fp8) {
+                if (l.wq_b.fmt != 0) gg::rows(l.wq_b, c.w16, false, s);
+                else x3::reconstruct_rows(l.wq_b, c.w16, false, s);
+                lt::fp8_quant_f16(c.w16, l.wq_b.n, l.wq_b.k, l.wq_b.k, wqb8_ptr, l.wq_b.k, lt::fp8_scale_slot(2), s);
+                lt::fp8_quant_f16(c.qr16, T, g.q_lora, g.q_lora, qr8_ptr, g.q_lora, lt::fp8_scale_slot(4), s);
+            } else {
+                if (l.wq_b.fmt != 0) gg::rows(l.wq_b, wqb16_ptr, false, s);
+                else x3::reconstruct_rows(l.wq_b, wqb16_ptr, false, s);
+            }
+            if (woa_fp8) {
+                for (int gi = 0; gi < OG; ++gi) {
+                    const x3::Mat& m = l.wo_a[gi];
+                    if (m.fmt != 0) gg::rows(m, c.w16 + (size_t) gi * woa_one_all, false, s);
+                    else x3::reconstruct_rows(m, c.w16 + (size_t) gi * woa_one_all, false, s);
+                }
+                lt::fp8_quant_f16(c.w16, OG * g.o_lora, per_all, per_all, woa8_ptr, per_all, lt::fp8_scale_slot(3), s);
+            } else {
+                for (int gi = 0; gi < OG; ++gi) {
+                    const x3::Mat& m = l.wo_a[gi];
+                    if (m.fmt != 0) gg::rows(m, woa16_ptr + (size_t) gi * woa_one_all, false, s);
+                    else x3::reconstruct_rows(m, woa16_ptr + (size_t) gi * woa_one_all, false, s);
+                }
             }
         }
         if (NHL == 0 && !slab_ar) CK(cudaMemsetAsync(c.acc, 0, (size_t) T * D * sizeof(*c.acc), s));   // (no heads)
@@ -20457,14 +20610,24 @@ struct Model::Impl {
             const bool use_q16_fast = attn_pre_deq && attn_f16_q && na > kAttnScratchT && na >= 64 &&
                                       HD == 512 && (NHL & 15) == 0 && l.wq_b.n == HQ;
             bool o16_fused = false;
+            bool o8_fused = false;
             if (use_q16_fast) {
-                const __half one16 = __float2half(1.0f), zero16 = __float2half(0.0f);
-                if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.wq_b.n, na, l.wq_b.k, &one16, c.w16_attn,
-                                 CUDA_R_16F, l.wq_b.k, c.qr16 + (size_t) a0 * g.q_lora, CUDA_R_16F, g.q_lora,
-                                 &zero16, c.q, CUDA_R_16F, HQ, CUBLAS_COMPUTE_16F,
-                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
-                    err = "cublasGemmEx (wq_b packed f16) failed";
-                    return false;
+                if (wqb_fp8) {
+                    if (!lt::fp8_gemm(s, wqb8_ptr, l.wq_b.k, lt::fp8_scale_slot(2),
+                                      qr8_ptr + (size_t) a0 * g.q_lora, g.q_lora, lt::fp8_scale_slot(4),
+                                      c.q, HQ, true, l.wq_b.n, na, l.wq_b.k, attn_ws, attn_ws_bytes)) {
+                        err = "cublasLt FP8 (wq_b packed f16) failed";
+                        return false;
+                    }
+                } else {
+                    const __half one16 = __float2half(1.0f), zero16 = __float2half(0.0f);
+                    if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.wq_b.n, na, l.wq_b.k, &one16, wqb16_ptr,
+                                     CUDA_R_16F, l.wq_b.k, c.qr16 + (size_t) a0 * g.q_lora, CUDA_R_16F, g.q_lora,
+                                     &zero16, c.q, CUDA_R_16F, HQ, CUBLAS_COMPUTE_16F,
+                                     CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                        err = "cublasGemmEx (wq_b packed f16) failed";
+                        return false;
+                    }
                 }
                 rope_q_f16_inplace(reinterpret_cast<uint16_t*>(c.q), na, NHL, HD, g.rd, (int) (p0 + a0), freqs, s);
                 prof_mark(d, 6, true);
@@ -20476,10 +20639,13 @@ struct Model::Impl {
                 ar.R = l.ratio;
                 ar.kcap = g.ix_topk;
                 o16_fused = (g.rd == 0 || g.rd == 64);
+                uint8_t* o8_direct = (o16_fused && woa_fp8 && na >= 64)
+                                         ? reinterpret_cast<uint8_t*>(c.w16)
+                                         : nullptr;
                 if (!sparse_attn_f16(reinterpret_cast<const uint16_t*>(c.q), c.ext, ckv,
                                      c.topk + (size_t) a0 * topk_stride(), (int) topk_stride(), ar, l.sink, NHL, HD,
                                      na, 1.0f / std::sqrt((float) HD), c.o, s,
-                                     o16_fused ? c.o16 : nullptr, freqs, g.rd)) {
+                                     o16_fused ? c.o16 : nullptr, freqs, g.rd, o8_direct, &o8_fused)) {
                     err = "sparse_attn_f16 failed";
                     return false;
                 }
@@ -20491,9 +20657,16 @@ struct Model::Impl {
                         return v != nullptr && std::atoi(v) != 0;
                     }();
                     const float one = 1.0f, zero = 0.0f;
-                    if (gemm_f16_q && na >= 64) {
+                    if (wqb_fp8) {
+                        if (!lt::fp8_gemm(s, wqb8_ptr, l.wq_b.k, lt::fp8_scale_slot(2),
+                                          qr8_ptr + (size_t) a0 * g.q_lora, g.q_lora, lt::fp8_scale_slot(4),
+                                          c.q, HQ, false, l.wq_b.n, na, l.wq_b.k, attn_ws, attn_ws_bytes)) {
+                            err = "cublasLt FP8 (wq_b pre-deq) failed";
+                            return false;
+                        }
+                    } else if (gemm_f16_q && na >= 64) {
                         const __half one16 = __float2half(1.0f), zero16 = __float2half(0.0f);
-                        if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.wq_b.n, na, l.wq_b.k, &one16, c.w16_attn,
+                        if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.wq_b.n, na, l.wq_b.k, &one16, wqb16_ptr,
                                          CUDA_R_16F, l.wq_b.k, c.qr16 + (size_t) a0 * g.q_lora, CUDA_R_16F, g.q_lora,
                                          &zero16, c.q, CUDA_R_16F, 2 * HQ, CUBLAS_COMPUTE_16F,
                                          CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
@@ -20501,7 +20674,7 @@ struct Model::Impl {
                             return false;
                         }
                         widen_rows_f16(c.q, l.wq_b.n, (size_t) HQ, na, s, 0);
-                    } else if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.wq_b.n, na, l.wq_b.k, &one, c.w16_attn,
+                    } else if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.wq_b.n, na, l.wq_b.k, &one, wqb16_ptr,
                                             CUDA_R_16F, l.wq_b.k, c.qr16 + (size_t) a0 * g.q_lora, CUDA_R_16F, g.q_lora,
                                             &zero, c.q, CUDA_R_32F, HQ, CUBLAS_COMPUTE_32F,
                                             CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
@@ -20551,32 +20724,46 @@ struct Model::Impl {
                 return v != nullptr && std::atoi(v) != 0;
             }();
             if (attn_pre_deq || woa_batch) {
-                uint16_t* woa_ptr = attn_pre_deq ? (c.w16_attn + wqb_elems) : c.w16;
-                if (!attn_pre_deq) {
-                    for (int gi = 0; gi < OG; ++gi) {
-                        const x3::Mat& m = l.wo_a[gi];
-                        if (m.fmt != 0) gg::rows(m, woa_ptr + (size_t) gi * woa_one, false, s);
-                        else x3::reconstruct_rows(m, woa_ptr + (size_t) gi * woa_one, false, s);
+                uint16_t* oa16_dst = wob_defer ? c.oa16_full + (size_t) a0 * OG * g.o_lora : c.oa16;
+                if (woa_fp8 && na >= 64) {
+                    uint8_t* o8 = reinterpret_cast<uint8_t*>(c.w16);
+                    float* sc_o = o8_fused ? lt::fp8_const_scale(0.5f, s) : lt::fp8_scale_slot(5);
+                    if (!o8_fused) lt::fp8_quant_f16(c.o16, na, HQ, HQ, o8, HQ, sc_o, s);
+                    if (!lt::fp8_gemm_strided_batched(s, woa8_ptr, per, (long long) woa_one, lt::fp8_scale_slot(3),
+                                                      o8, HQ, (long long) per, sc_o,
+                                                      oa16_dst, OG * g.o_lora, (long long) g.o_lora, true,
+                                                      g.o_lora, na, per, OG, attn_ws, attn_ws_bytes)) {
+                        err = "cublasLt FP8 batched (wo_a) failed";
+                        return false;
+                    }
+                } else {
+                    uint16_t* woa_ptr = attn_pre_deq ? woa16_ptr : c.w16;
+                    if (!attn_pre_deq) {
+                        for (int gi = 0; gi < OG; ++gi) {
+                            const x3::Mat& m = l.wo_a[gi];
+                            if (m.fmt != 0) gg::rows(m, woa_ptr + (size_t) gi * woa_one, false, s);
+                            else x3::reconstruct_rows(m, woa_ptr + (size_t) gi * woa_one, false, s);
+                        }
+                    }
+                    const float one = 1.0f, zero = 0.0f;
+                    const __half one16 = __float2half(1.0f), zero16 = __float2half(0.0f);
+                    const cublasComputeType_t ctype = (gemm_f16_woa && na >= 64) ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F;
+                    const void* pa = ctype == CUBLAS_COMPUTE_16F ? (const void*) &one16 : (const void*) &one;
+                    const void* pb = ctype == CUBLAS_COMPUTE_16F ? (const void*) &zero16 : (const void*) &zero;
+                    const cublasStatus_t bst = cublasGemmStridedBatchedEx(
+                        c.blas, CUBLAS_OP_T, CUBLAS_OP_N, g.o_lora, na, per, pa,
+                        woa_ptr, CUDA_R_16F, per, (long long) woa_one,
+                        c.o16, CUDA_R_16F, HQ, (long long) per,
+                        pb,
+                        oa16_dst, CUDA_R_16F, OG * g.o_lora, (long long) g.o_lora,
+                        OG, ctype, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    if (bst != CUBLAS_STATUS_SUCCESS) {
+                        err = "cublasGemmStridedBatchedEx (wo_a f16): status " + std::to_string((int) bst);
+                        return false;
                     }
                 }
-                uint16_t* oa16_dst = wob_defer ? c.oa16_full + (size_t) a0 * OG * g.o_lora : c.oa16;
-                const float one = 1.0f, zero = 0.0f;
-                const __half one16 = __float2half(1.0f), zero16 = __float2half(0.0f);
-                const cublasComputeType_t ctype = (gemm_f16_woa && na >= 64) ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F;
-                const void* pa = ctype == CUBLAS_COMPUTE_16F ? (const void*) &one16 : (const void*) &one;
-                const void* pb = ctype == CUBLAS_COMPUTE_16F ? (const void*) &zero16 : (const void*) &zero;
-                const cublasStatus_t bst = cublasGemmStridedBatchedEx(
-                    c.blas, CUBLAS_OP_T, CUBLAS_OP_N, g.o_lora, na, per, pa,
-                    woa_ptr, CUDA_R_16F, per, (long long) woa_one,
-                    c.o16, CUDA_R_16F, HQ, (long long) per,
-                    pb,
-                    oa16_dst, CUDA_R_16F, OG * g.o_lora, (long long) g.o_lora,
-                    OG, ctype, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                if (bst != CUBLAS_STATUS_SUCCESS) {
-                    err = "cublasGemmStridedBatchedEx (wo_a f16): status " + std::to_string((int) bst);
-                    return false;
-                }
-                if (!wob_defer && !gemm(d, c, l.wo_b, oa16_dst, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err))
+                if (!wob_defer && !gemm(d, c, l.wo_b, oa16_dst, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err,
+                                        !attn_pre_deq))
                     return false;
             } else {
                 for (int gi = 0; gi < OG; ++gi)
@@ -20657,10 +20844,43 @@ struct Model::Impl {
         if (rhp && !rh_p_early(c, L0, T, n_vs, s, rh_vt, rh_sq, err)) return false;
         // the shared expert into acc while the host waits for the bounds
         static const bool sh_f16 = std::getenv("DS4_GEMM_F16") != nullptr && std::atoi(std::getenv("DS4_GEMM_F16")) != 0;
+        const size_t sh_x8_b = align256((size_t) T * (size_t) D);
+        const size_t sh_w8_b = align256((size_t) FF * (size_t) D);
+        const size_t sh_ws_b = 8ULL << 20;
+        const bool sh_fp8 = (lt::fp8_dense_mask() & 2) != 0 && T >= 64 &&
+                            c.w16_attn != nullptr && (D & 15) == 0 && (FF & 15) == 0 &&
+                            (size_t) l.s1.n * (size_t) l.s1.k <= c.w16_elems &&
+                            (size_t) l.s3.n * (size_t) l.s3.k <= c.w16_elems &&
+                            sh_x8_b + sh_w8_b + sh_ws_b <= c.w16_attn_elems * 2 &&
+                            lt::fp8_scale_slot(1) != nullptr;
         const bool sh_fast = sh_f16 && T >= 64 &&
                              (size_t) l.s1.n * (size_t) l.s1.k <= c.w16_elems &&
                              (size_t) l.s3.n * (size_t) l.s3.k <= c.w16_elems;
-        if (sh_fast) {
+        if (sh_fp8) {
+            uint8_t* base8 = reinterpret_cast<uint8_t*>(c.w16_attn);
+            uint8_t* x8 = base8;
+            uint8_t* w8 = base8 + sh_x8_b;
+            void* ws = w8 + sh_w8_b;
+            float* sc_w = lt::fp8_scale_slot(0);
+            float* sc_x = lt::fp8_scale_slot(1);
+            lt::fp8_quant_f16(c.x16, T, D, D, x8, D, sc_x, s);
+            if (l.s1.fmt != 0) gg::rows(l.s1, c.w16, false, s);
+            else x3::reconstruct_rows(l.s1, c.w16, false, s);
+            lt::fp8_quant_f16(c.w16, FF, D, D, w8, D, sc_w, s);
+            if (!lt::fp8_gemm(s, w8, D, sc_w, x8, D, sc_x, c.sg, FF, true, FF, T, D, ws, sh_ws_b)) {
+                err = "cublasLt FP8 (s1) failed";
+                return false;
+            }
+            if (l.s3.fmt != 0) gg::rows(l.s3, c.w16, false, s);
+            else x3::reconstruct_rows(l.s3, c.w16, false, s);
+            lt::fp8_quant_f16(c.w16, FF, D, D, w8, D, sc_w, s);
+            if (!lt::fp8_gemm(s, w8, D, sc_w, x8, D, sc_x, c.su, FF, true, FF, T, D, ws, sh_ws_b)) {
+                err = "cublasLt FP8 (s3) failed";
+                return false;
+            }
+            gg::iq::swiglu_h16_pair_to_h16(reinterpret_cast<const uint16_t*>(c.sg), reinterpret_cast<const uint16_t*>(c.su),
+                                           T * FF, g.lim, c.sh16, s);
+        } else if (sh_fast) {
             const __half one16 = __float2half(1.0f), zero16 = __float2half(0.0f);
             if (l.s1.fmt != 0) gg::rows(l.s1, c.w16, false, s);
             else x3::reconstruct_rows(l.s1, c.w16, false, s);
@@ -20688,6 +20908,17 @@ struct Model::Impl {
         }
         if (!gemm(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, err)) return false;
         ablate_sub(d, c.acc, T, wp, l.il, 1, s);
+        {
+            static const int iq_fp8_env = std::getenv("DS4_IQ_FP8") ? std::atoi(std::getenv("DS4_IQ_FP8")) : 0;
+            const size_t sg_cap = (size_t) c.C * (size_t) FF * sizeof(float);
+            const size_t x8_off = (((size_t) T * (size_t) D) + 15u) & ~(size_t) 15u;
+            if (iq_fp8_env > 0 && c.sg != nullptr && c.x16 != nullptr && (D & 15) == 0 &&
+                x8_off + (size_t) T * sizeof(float) <= sg_cap) {
+                uint8_t* x8_dst = reinterpret_cast<uint8_t*>(c.sg);
+                float* x8_sc = reinterpret_cast<float*>(x8_dst + x8_off);
+                gg::iq::quant_f16_to_fp8(c.x16, T, D, x8_dst, x8_sc, s);
+            }
+        }
         const bool xsum = c.acc64 != nullptr && chunk_par();   // (moe_combine_x's: from 0 each layer)
         if (xsum) CK(cudaMemsetAsync(c.acc64, 0, (size_t) T * D * sizeof(long long), s));
         prof_mark(d, 2, true);
@@ -20774,9 +21005,12 @@ struct Model::Impl {
             }();
             if (mi == 0 && wp.k + 1 == (int) c.fl_T.size() && warm_on) {   // (warm_after only when enabled)
                 const int w = std::min(T, kWarmRows);
-                L0.last_picks.resize((size_t) w * kPicks);
-                CK(cudaMemcpyAsync(L0.last_picks.data(), c.ridx + (size_t) (T - w) * kPicks, L0.last_picks.size() * 4,
-                                   cudaMemcpyDeviceToHost, s));
+                if (L0.last_picks_pin == nullptr) halloc(L0.last_picks_pin, (size_t) kWarmRows * kPicks, err);
+                if (L0.last_picks_pin != nullptr) {
+                    L0.last_picks_w = w;
+                    CK(cudaMemcpyAsync(L0.last_picks_pin, c.ridx + (size_t) (T - w) * kPicks,
+                                       (size_t) w * kPicks * 4, cudaMemcpyDeviceToHost, s));
+                }
             }
             if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
             static const bool flow_ar_dma = [] {
@@ -22268,10 +22502,12 @@ struct Model::Impl {
             int borrow_rn = c.own_ring_n;
             const int target_rn = C >= 2048 ? c.ring_cap : (C >= 1024 ? std::min(c.ring_cap, 64) : c.own_ring_n);
             if (c.flow && !c.tp_lend && !c.x3_lend && target_rn > c.own_ring_n && c.ring_stride > 0) {
-                const size_t want_rb = align256((size_t) target_rn * c.ring_stride);
-                if (chunk_need + want_rb + 256 <= d.tail_bytes) {
-                    ring_b = want_rb;
-                    borrow_rn = target_rn;
+                const size_t avail_rb = d.tail_bytes > chunk_need + 256 ? (d.tail_bytes - chunk_need - 256) : 0;
+                const int fit_rn = (int) (avail_rb / c.ring_stride) / Chunk::kParts * Chunk::kParts;
+                const int use_rn = std::min(target_rn, fit_rn);
+                if (use_rn > c.own_ring_n) {
+                    ring_b = align256((size_t) use_rn * c.ring_stride);
+                    borrow_rn = use_rn;
                 }
             }
             const size_t need = chunk_need + ring_b;
@@ -22892,6 +23128,12 @@ struct Model::Impl {
         if (gb <= 0) return;
         std::vector<std::pair<int, int>> w;   // (layer, expert), the order they are read in
         std::vector<char> seen;
+        for (Layer& l : L) {
+            if (l.last_picks_pin != nullptr && l.last_picks_w > 0) {
+                l.last_picks.assign(l.last_picks_pin, l.last_picks_pin + (size_t) l.last_picks_w * kPicks);
+                l.last_picks_w = 0;
+            }
+        }
         int rows = 0;
         for (const Layer& l : L) rows = std::max(rows, (int) (l.last_picks.size() / kPicks));
         for (int t = rows - 1; t >= 0; --t)
