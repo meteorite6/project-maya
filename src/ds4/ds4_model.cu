@@ -18009,6 +18009,13 @@ struct Model::Impl {
         return os::resident_sampled(mx_mat(l, e, 0), mx_part_bytes(l, 0), 1) &&
                os::resident_sampled(mx_mat(l, e, 2), mx_part_bytes(l, 2), 1);
     }
+    // expert e of layer l can be streamed at full speed on the PCIe lane: when the RAM store uses CUDA-pinned zero-copy,
+    // an unpinned RAM-store expert stays warm on the CPU lane rather than paying a slow host memcpy into ln_host
+    bool lane_streamable(const Layer& l, int e) const {
+        if (zc_ok(l, e)) return true;
+        if (ln_zc && store && store->pinned() && store->covers(l.il)) return store->has_pinned(l.il, e);
+        return lane_warm(l, e);
+    }
     // (serve_lane) of a decode request's CPU-lane picks (expert, pick i), the ones the stream lane takes (pcie::split
     // on this class's costs, at most the device's slots): out of `picks`, the request's pull published (always - the
     // device's fetch kernel waits for it; none streamed: no src), their reads started.  The batch before is done by now
@@ -18034,6 +18041,15 @@ struct Model::Impl {
         lt.t0 = now_ms();
         const LaneDev& D = ln_dev[(size_t) C.dev];
         const int n = std::min((int) picks.size(), kPicks);
+        const bool zc_pin_filter = ln_zc && store && store->pinned() && store->covers(l.il) && ln_force.empty();
+        int n_st = n;
+        if (zc_pin_filter && n > 0) {
+            // Put zero-copy streamable experts first so pcie::split chooses pinned experts and leaves unpinned
+            // RAM-store experts on the CPU lane (warm in RAM, avoiding slow host memcpy + lane_note poisoning).
+            auto it = std::stable_partition(picks.begin(), picks.begin() + n,
+                                            [&](const std::pair<int, int>& p) { return lane_streamable(l, p.first); });
+            n_st = (int) (it - picks.begin());
+        }
         unsigned cold = 0, m = 0;
         if (n > 0) {
             ++C.n_req;
@@ -18051,7 +18067,12 @@ struct Model::Impl {
                     // Full coverage replaces only the streaming arm. The whole-step check's CPU arm and fallback stay intact.
                     m = (1u << n) - 1u;
                 } else {
-                    m = pcie::split(C.cost, n, cold, D.slots);
+                    const int cap_slots = zc_pin_filter && cold == 0 ? std::min(D.slots, n_st) : D.slots;
+                    m = cap_slots > 0 ? pcie::split(C.cost, n, cold, cap_slots) : 0u;
+                    if (zc_pin_filter && m != 0u) {
+                        for (int j = n_st; j < n; ++j)
+                            if (((cold >> j) & 1u) == 0u) m &= ~(1u << j);
+                    }
                     LaneAB& A = C.ab[cold != 0 ? 1 : 0];
                     if (m != 0 && (A.verdict < 0 || tok_ab_off))   // (tok_ab_off: the whole-step check's turn, or its verdict)
                         m = 0;
@@ -18086,7 +18107,12 @@ struct Model::Impl {
         C.n_stream += ns;
         st.stream_experts += ns;
         if (ns > 0) {
-            lane_go(l, C.dev, ns, slot, ex, P, seq, ln_force.empty() ? &C : nullptr, (cold & m) == 0u);
+            bool all_warm = (cold & m) == 0u;
+            if (all_warm && ln_zc && store && store->pinned()) {
+                for (int q = 0; q < ns; ++q)
+                    if (!zc_ok(l, ex[q]) && ln_job.sto[slot[q]] < 0) { all_warm = false; break; }
+            }
+            lane_go(l, C.dev, ns, slot, ex, P, seq, ln_force.empty() ? &C : nullptr, all_warm);
             ln_job.ab = lt.ab_split ? lt.ab : -1;
             ln_job.t_start = lt.t0;
             ln_job.t_cpu = 0;
@@ -18147,9 +18173,9 @@ struct Model::Impl {
         lt.t0 = now_ms();
         lt.warm = false;   // (lane_answer: no timing of a window's CPU lane)
         const LaneDev& D = ln_dev[(size_t) C.dev];
-        // the window's distinct experts: (tokens, expert), in RAM ones the candidates
+        // the window's distinct experts: (tokens, expert), streamable (pinned zero-copy) ones the candidates
         std::vector<std::pair<int, int>> ex;   // (-tokens, expert)
-        int n_u = 0, n_cold = 0, cold_extra = 0;
+        int n_u = 0, n_cold = 0, fixed_extra = 0;
         {
             std::vector<std::pair<int, int>> sp = picks;
             std::sort(sp.begin(), sp.end());
@@ -18158,8 +18184,11 @@ struct Model::Impl {
                 while (b < sp.size() && sp[b].first == sp[a].first) ++b;
                 const int m = (int) (b - a);
                 ++n_u;
-                if (lane_warm(l, sp[a].first)) ex.push_back({-m, sp[a].first});
-                else { ++n_cold; cold_extra += (m - 1); }
+                if (lane_streamable(l, sp[a].first)) ex.push_back({-m, sp[a].first});
+                else {
+                    if (!lane_warm(l, sp[a].first)) ++n_cold;
+                    fixed_extra += (m - 1);
+                }
                 a = b;
             }
         }
@@ -18175,7 +18204,7 @@ struct Model::Impl {
                 const char* v = std::getenv("DS4_WIN_CPU_SLOPE");
                 return v != nullptr ? std::max(0.0, std::atof(v)) : 0.30;
             }();
-            double total_extra = (double) cold_extra;
+            double total_extra = (double) fixed_extra;
             for (const auto& e_ : ex) total_extra += (double) (-e_.first - 1);
             double pref_extra = 0.0;
             double bt = 1e30;
@@ -18218,7 +18247,12 @@ struct Model::Impl {
         C.n_stream += ns;
         st.stream_experts += ns;
         if (ns > 0) {
-            lane_go(l, C.dev, ns, slot, exq, P, seq, ln_zc ? &C : nullptr, ln_zc);   // (in place: the device's time)
+            bool all_zc = ln_zc;
+            if (all_zc && store && store->pinned()) {
+                for (int q = 0; q < ns; ++q)
+                    if (!zc_ok(l, exq[q]) && ln_job.sto[slot[q]] < 0) { all_zc = false; break; }
+            }
+            lane_go(l, C.dev, ns, slot, exq, P, seq, ln_zc ? &C : nullptr, all_zc);   // (in place: the device's time)
             ln_job.ab = -1;
             ln_job.t_start = lt.t0;
             ln_job.t_cpu = 0;
@@ -18621,9 +18655,13 @@ struct Model::Impl {
             LaneDev& D = ln_dev[(size_t) C.dev];
             if (D.vram == nullptr || D.host_dev == nullptr) continue;   // (its GPU keeps the CPU lane alone)
             std::vector<int> ex;
-            for (int pass = 0; pass < 2 && ex.size() < 8; ++pass)
-                for (int e = 0; e < l.n_exp && ex.size() < 8; ++e)
-                    if (l.slot[(size_t) e] < 0 && lane_warm(l, e) == (pass == 0)) ex.push_back(e);
+            for (int pass = 0; pass < 3 && ex.size() < 8; ++pass)
+                for (int e = 0; e < l.n_exp && ex.size() < 8; ++e) {
+                    if (l.slot[(size_t) e] >= 0) continue;
+                    const bool st = lane_streamable(l, e), wm = lane_warm(l, e);
+                    const bool want = pass == 0 ? st : pass == 1 ? (wm && !st) : !wm;
+                    if (want) ex.push_back(e);
+                }
             if (ex.empty()) continue;
             if (!(store && store->covers(l.il)))
                 for (int e : ex) read_mx(l, e, ln_host);   // (their pages in RAM)

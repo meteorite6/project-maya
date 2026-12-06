@@ -714,6 +714,17 @@ public:
         return sp.state == kReady ||
                (sp.state == kLoading && sp.left.load(std::memory_order_acquire) == 0 && !sp.bad.load(std::memory_order_acquire));
     }
+    /// (layer, e) here, ready, and in a CUDA-pinned chunk (zero-copy PCIe streamable)
+    bool has_pinned(int layer, int e) const {
+        if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        const int s = where_[(size_t) layer][(size_t) e];
+        if (s < 0) return false;
+        const Slot& sp = slots_[(size_t) s];
+        return sp.dev_base != nullptr &&
+               (sp.state == kReady ||
+                (sp.state == kLoading && sp.left.load(std::memory_order_acquire) == 0 && !sp.bad.load(std::memory_order_acquire)));
+    }
 
     /// The free RAM looked at: below `floor` chunks are given back from the end (stopping at one with a slot in use -
     /// pinned or reading) until it is back above it; a new chunk is allowed again once grow_room beside it is free.

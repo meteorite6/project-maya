@@ -4884,10 +4884,10 @@ __global__ void __launch_bounds__(kThreads) hc_post_inplace_vec4_kernel(const fl
     for (int k = 0; k < 4; ++k) {
         const float pk = pt[k], c0 = cb[0 * 4 + k], c1 = cb[1 * 4 + k], c2 = cb[2 * 4 + k], c3 = cb[3 * 4 + k];
         float4 o;
-        o.x = pk * yv.x + c0 * r0.x + c1 * r1.x + c2 * r2.x + c3 * r3.x;
-        o.y = pk * yv.y + c0 * r0.y + c1 * r1.y + c2 * r2.y + c3 * r3.y;
-        o.z = pk * yv.z + c0 * r0.z + c1 * r1.z + c2 * r2.z + c3 * r3.z;
-        o.w = pk * yv.w + c0 * r0.w + c1 * r1.w + c2 * r2.w + c3 * r3.w;
+        o.x = __fmaf_rn(c3, r3.x, __fmaf_rn(c2, r2.x, __fmaf_rn(c1, r1.x, __fmaf_rn(c0, r0.x, __fmul_rn(pk, yv.x)))));
+        o.y = __fmaf_rn(c3, r3.y, __fmaf_rn(c2, r2.y, __fmaf_rn(c1, r1.y, __fmaf_rn(c0, r0.y, __fmul_rn(pk, yv.y)))));
+        o.z = __fmaf_rn(c3, r3.z, __fmaf_rn(c2, r2.z, __fmaf_rn(c1, r1.z, __fmaf_rn(c0, r0.z, __fmul_rn(pk, yv.z)))));
+        o.w = __fmaf_rn(c3, r3.w, __fmaf_rn(c2, r2.w, __fmaf_rn(c1, r1.w, __fmaf_rn(c0, r0.w, __fmul_rn(pk, yv.w)))));
         hr[(size_t) k * dim4 + e4] = o;
     }
 }
@@ -4948,10 +4948,10 @@ __global__ void __launch_bounds__(kThreads) hc_post_and_mix_kernel(const float* 
             for (int k = 0; k < 4; ++k) {
                 const float p = pk[k], c0k = cb[0 * 4 + k], c1k = cb[1 * 4 + k], c2k = cb[2 * 4 + k], c3k = cb[3 * 4 + k];
                 float4 o;
-                o.x = p * yv.x + c0k * r0.x + c1k * r1.x + c2k * r2.x + c3k * r3.x;
-                o.y = p * yv.y + c0k * r0.y + c1k * r1.y + c2k * r2.y + c3k * r3.y;
-                o.z = p * yv.z + c0k * r0.z + c1k * r1.z + c2k * r2.z + c3k * r3.z;
-                o.w = p * yv.w + c0k * r0.w + c1k * r1.w + c2k * r2.w + c3k * r3.w;
+                o.x = __fmaf_rn(c3k, r3.x, __fmaf_rn(c2k, r2.x, __fmaf_rn(c1k, r1.x, __fmaf_rn(c0k, r0.x, __fmul_rn(p, yv.x)))));
+                o.y = __fmaf_rn(c3k, r3.y, __fmaf_rn(c2k, r2.y, __fmaf_rn(c1k, r1.y, __fmaf_rn(c0k, r0.y, __fmul_rn(p, yv.y)))));
+                o.z = __fmaf_rn(c3k, r3.z, __fmaf_rn(c2k, r2.z, __fmaf_rn(c1k, r1.z, __fmaf_rn(c0k, r0.z, __fmul_rn(p, yv.z)))));
+                o.w = __fmaf_rn(c3k, r3.w, __fmaf_rn(c2k, r2.w, __fmaf_rn(c1k, r1.w, __fmaf_rn(c0k, r0.w, __fmul_rn(p, yv.w)))));
                 hr[(size_t) k * dim4 + e4] = o;
                 sh[wp][k][lane] = o;
                 ss_t = fmaf(o.x, o.x, fmaf(o.y, o.y, fmaf(o.z, o.z, fmaf(o.w, o.w, ss_t))));
