@@ -7232,7 +7232,7 @@ struct Model::Impl {
         for (;;) {
             const int T = fl_rows(c, k, il);
             const Layer& l = L[(size_t) il];
-            if (T >= 1024 && l.nm == 1 && l.il >= 0 && l.il < (int) c.pre_map.size()) {
+            if (T >= 256 && l.nm == 1 && l.il >= 0 && l.il < (int) c.pre_map.size()) {
                 const bool use_sto = store_flow && store && store->covers(l.il);
                 in_sto.clear();
                 if (use_sto) store->has_layer(l.il, in_sto);
@@ -7240,9 +7240,10 @@ struct Model::Impl {
                 double sum = 0;
                 for (int e = 0; e < l.n_exp; ++e) sum += pr[e];
                 const double picks = (double) l.k_exp * T;
-                // Continuous prefetch thresholds: T>=4096 all cold experts, T>=1024 q>=0.90
-                const double pre_q = pq_env != nullptr ? std::atof(pq_env)
-                                                       : (T >= 4096 ? 0.0 : 0.90);
+                // Continuous prefetch thresholds: T>=4096 all cold experts, T>=1024 q>=0.90, T>=256 q>=0.96
+                const double pre_q = T < 1024
+                                         ? (pq_env != nullptr ? std::max(0.96, std::atof(pq_env)) : 0.96)
+                                         : (pq_env != nullptr ? std::atof(pq_env) : (T >= 4096 ? 0.0 : 0.90));
                 std::vector<std::pair<double, int>> ssd_cands;
                 ssd_cands.reserve(l.host_list.size());
                 for (int e : l.host_list) {
@@ -7349,7 +7350,7 @@ struct Model::Impl {
         const bool use_sto = store_flow && store && store->covers(il);
         if (use_sto) store->has_layer(il, in_sto);
         // Continuous cross-layer SSD prefetch into c.pre_stage (zero head-of-line blocking on RAM-store!)
-        const bool use_pre = use_sto && c.pre_stage != nullptr && !c.lm && l.nm == 1;
+        const bool use_pre = use_sto && c.pre_stage != nullptr && !c.lm && l.nm == 1 && !c.pre_plan.empty();
         if (use_pre) flow_pre_fill(c);
         static const double waste = std::getenv("DS4_SPEC_WASTE") ? std::atof(std::getenv("DS4_SPEC_WASTE")) : 0.20;
         const bool early = c.spec_dyn > 0 && (c.it_spec < 2u * (uint64_t) c.ring_n ||
@@ -7389,9 +7390,9 @@ struct Model::Impl {
                                        : (size_t) (c.S + c.ring_n);
         if (cand_ssd.size() > ssd_cap) cand_ssd.resize(ssd_cap);
         // Pre-DMA top likely PINNED RAM-store & ready pre_stage experts first (zero head-of-line blocking!), then unpinned
-        const size_t ram_cap = (use_sto && T >= 1024 && c.ring_n >= 32)
+        const size_t ram_cap = (use_sto && T >= 256 && c.ring_n >= 32)
                                    ? std::min<size_t>((size_t) (c.ring_n - std::min<int>(c.ring_n / 4, 16)),
-                                                      (size_t) (T >= 2048 ? 112 : 48))
+                                                      (size_t) (T >= 2048 ? 112 : T >= 1024 ? 48 : 24))
                                    : 0;
         cand.reserve(ram_cap + cand_ssd.size());
         for (const auto& x : cand_ram_pin) {
@@ -17592,6 +17593,7 @@ struct Model::Impl {
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
                     if (store && store->counts().misses.load(std::memory_order_relaxed) != misses0) lt.warm = false;
+                    if (T > 1 && nslots != (int) ents.size()) lt.warm = false;   // (multi-token reuse: not a 1-tok/expert CPU sample)
                     const int D = g.dim;
                     // (DS4_LANE_PARITY: each slot's output as its pick's own part - the device sums it in the pick's
                     //  place, as it would have summed the expert from its VRAM; no weighted sum here.  A tensor-parallel
@@ -18195,7 +18197,6 @@ struct Model::Impl {
             ln_job.ab = -1;
         }
         lt.t0 = now_ms();
-        lt.warm = false;   // (lane_answer: no timing of a window's CPU lane)
         const LaneDev& D = ln_dev[(size_t) C.dev];
         // the window's distinct experts: (tokens, expert), streamable (pinned zero-copy) ones the candidates
         std::vector<std::pair<int, int>> ex;   // (-tokens, expert)
@@ -18216,6 +18217,10 @@ struct Model::Impl {
                 a = b;
             }
         }
+        // Keep CPU lane timing symmetric with stream lane timing in speculative windows: when every CPU-lane pick
+        // is warm in RAM and single-token (checked in serve_lane), lane_note updates C.cost.c under the same
+        // concurrent DDR5 load as C.cost.p so loaded PCIe time never races against an unloaded solo CPU time.
+        lt.warm = (n_cold == 0);
         std::sort(ex.begin(), ex.end());
         const pcie::Costs& k = C.cost;
         int ns = 0;
@@ -22653,7 +22658,10 @@ struct Model::Impl {
             // Borrow a wider flow ring (ring_cap slots, e.g. 24) out of d.tail during prefill at zero permanent VRAM cost!
             size_t ring_b = 0;
             int borrow_rn = c.own_ring_n;
-            const int target_rn = C >= 2048 ? c.ring_cap : (C >= 1024 ? std::min(c.ring_cap, 64) : c.own_ring_n);
+            const int target_rn = C >= 2048 ? c.ring_cap
+                                : (C >= 1024 ? std::min(c.ring_cap, 64)
+                                : (C >= 512  ? std::min(c.ring_cap, 48)
+                                : (C >= 256  ? std::min(c.ring_cap, 32) : c.own_ring_n)));
             if (c.flow && !c.tp_lend && !c.x3_lend && target_rn > c.own_ring_n && c.ring_stride > 0) {
                 const size_t avail_rb = d.tail_bytes > chunk_need + 256 ? (d.tail_bytes - chunk_need - 256) : 0;
                 const int fit_rn = (int) (avail_rb / c.ring_stride) / Chunk::kParts * Chunk::kParts;

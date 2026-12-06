@@ -75,7 +75,7 @@
     "DS4_IQ_FP8": "0",
     "DS4_FAT_ROWS": "32",
     "DS4_INDEX_TC": "1",
-    "DS4_WIN_CPU_SLOPE": "0",
+    "DS4_WIN_CPU_SLOPE": "0.15",
     "DS4_STREAM_TOKEN_AB": "0",
     "DS4_RAM_HEADROOM_GB": "9",
     "DS4_PIN_HEADROOM_GB": "9",
