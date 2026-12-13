@@ -265,6 +265,24 @@ public:
         return true;
     }
 
+    /// Synchronously close every reader thread's cached per-thread file handles (e.g. before unmapping views on Windows
+    /// so the OS handle count drops to zero and NTFS tears down the mapped section).
+    void flush_handles() {
+        std::unique_lock<std::mutex> lk(q_mu_);
+        reopen_ack_ = 0;
+        reopen_gen_.fetch_add(1, std::memory_order_release);
+        q_cv_.notify_all();
+        reopen_cv_.wait(lk, [&] { return reopen_ack_ >= th_.size(); });
+    }
+    void set_buf_fds(const std::vector<os::fd_t>& buf, const std::vector<os::fd_t>& direct = {}) {
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            files_.buf = buf;
+            if (!direct.empty()) files_.direct = direct;
+        }
+        flush_handles();
+    }
+
     size_t slot_bytes() const { return slot_bytes_; }
     size_t budget_bytes() const { return budget_bytes_; }
     size_t num_classes() const { return classes_.size(); }
@@ -1103,11 +1121,26 @@ private:
     void reader() {
         std::vector<os::fd_t> own;   // (unbuffered: this reader's own handles, opened as first needed)
         std::vector<char> tried;
+        uint32_t my_gen = 0;
         for (;;) {
             Job j;
             {
                 std::unique_lock<std::mutex> lk(q_mu_);
-                q_cv_.wait(lk, [&] { return quit_ || !demand_q_.empty() || !guess_q_.empty(); });
+                q_cv_.wait(lk, [&] {
+                    return quit_ || reopen_gen_.load(std::memory_order_acquire) != my_gen || !demand_q_.empty() ||
+                           !guess_q_.empty();
+                });
+                const uint32_t g = reopen_gen_.load(std::memory_order_acquire);
+                if (g != my_gen) {
+                    lk.unlock();
+                    for (os::fd_t f : own) os::close_fd(f);
+                    own.clear();
+                    tried.clear();
+                    my_gen = g;
+                    lk.lock();
+                    if (++reopen_ack_ >= th_.size()) reopen_cv_.notify_all();
+                    continue;
+                }
                 if (quit_) break;
                 std::deque<Job>& q = !demand_q_.empty() ? demand_q_ : guess_q_;
                 j = q.front();
@@ -1151,6 +1184,9 @@ private:
     std::condition_variable done_cv_;
     uint64_t done_ = 0;
     std::unique_ptr<std::atomic<bool>[]> no_direct_;   // [file]: unbuffered reads fail there
+    std::atomic<uint32_t> reopen_gen_{0};
+    size_t reopen_ack_ = 0;
+    std::condition_variable reopen_cv_;
     std::vector<std::thread> th_;
     std::mutex w_mu_;   // (watch_every's thread)
     std::condition_variable w_cv_;
