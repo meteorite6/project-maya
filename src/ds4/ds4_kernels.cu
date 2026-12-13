@@ -5204,23 +5204,28 @@ __global__ void __launch_bounds__(kThreads) hc_post_and_mix_kernel(const float* 
 }
 
 __global__ void __launch_bounds__(kThreads) bf16_to_f32_kernel(const uint16_t* __restrict__ src,
-                                                               float* __restrict__ dst, size_t n8) {
+                                                               float* __restrict__ dst, size_t n) {
     pdl_wait();
     pdl_trigger();
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n8) return;
-    const uint4 v = ((const uint4*) src)[i];
-    float4 a, b;
-    a.x = __uint_as_float((v.x & 0xffffu) << 16);
-    a.y = __uint_as_float(v.x & 0xffff0000u);
-    a.z = __uint_as_float((v.y & 0xffffu) << 16);
-    a.w = __uint_as_float(v.y & 0xffff0000u);
-    b.x = __uint_as_float((v.z & 0xffffu) << 16);
-    b.y = __uint_as_float(v.z & 0xffff0000u);
-    b.z = __uint_as_float((v.w & 0xffffu) << 16);
-    b.w = __uint_as_float(v.w & 0xffff0000u);
-    ((float4*) dst)[2 * i] = a;
-    ((float4*) dst)[2 * i + 1] = b;
+    const size_t base = i * 8;
+    if (base >= n) return;
+    if (base + 8 <= n) {
+        const uint4 v = ((const uint4*) src)[i];
+        float4 a, b;
+        a.x = __uint_as_float((v.x & 0xffffu) << 16);
+        a.y = __uint_as_float(v.x & 0xffff0000u);
+        a.z = __uint_as_float((v.y & 0xffffu) << 16);
+        a.w = __uint_as_float(v.y & 0xffff0000u);
+        b.x = __uint_as_float((v.z & 0xffffu) << 16);
+        b.y = __uint_as_float(v.z & 0xffff0000u);
+        b.z = __uint_as_float((v.w & 0xffffu) << 16);
+        b.w = __uint_as_float(v.w & 0xffff0000u);
+        ((float4*) dst)[2 * i] = a;
+        ((float4*) dst)[2 * i + 1] = b;
+    } else {
+        for (size_t k = base; k < n; ++k) dst[k] = __uint_as_float((uint32_t) src[k] << 16);
+    }
 }
 
 __global__ void __launch_bounds__(kThreads) hc_mix_scale_kernel(const float* __restrict__ h, int hcdim, int n_mix,
@@ -5764,14 +5769,14 @@ bool hc_post_and_mix(const float* y, float* h, const float* post, const float* c
 }
 void bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s) {
     if (n == 0) return;
-    const size_t n8 = n / 8;
-    pdl_launch(bf16_to_f32_kernel, (unsigned) cdiv((int) n8, kThreads), kThreads, 0, s, src, dst, n8);
+    const size_t n8 = (n + 7) / 8;
+    pdl_launch(bf16_to_f32_kernel, (unsigned) ((n8 + kThreads - 1) / kThreads), kThreads, 0, s, src, dst, n);
 }
 void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s) {
     if (T > 0) raw_launch(project_out_kernel, T, 1024, 0, s, y, r, scale, dim);
 }
 void project_out_rank2(float* y, const float* q0, const float* q1, float scale, int dim, int T, cudaStream_t s) {
-    if (T > 0) project_out_rank2_kernel<<<T, 1024, 0, s>>>(y, q0, q1, scale, dim);
+    if (T > 0) raw_launch(project_out_rank2_kernel, T, 1024, 0, s, y, q0, q1, scale, dim);
 }
 void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s) {
     pdl_launch(hc_mix_scale_kernel, T, kThreads, 0, s, h, hcdim, n_mix, eps, mixes);

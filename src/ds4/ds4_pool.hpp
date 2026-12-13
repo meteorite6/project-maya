@@ -221,11 +221,26 @@ public:
         }
 #if defined(_WIN32)
         if (use_iocp_ && iocp_ != nullptr) PostQueuedCompletionStatus(iocp_, 0, kWakeKey, nullptr);
+        flush_cv_.notify_all();
 #endif
         cv_.notify_all();
         for (auto& t : th_) t.join();
 #if defined(_WIN32)
         if (iocp_ != nullptr) CloseHandle(iocp_);
+#endif
+    }
+    /// Synchronously close cached private IOCP file handles when idle (e.g. before Pack::drop_views() on Windows so
+    /// NTFS handle refcount reaches zero and reopened HANDLE values can never alias stale IOCP bindings).
+    void flush_handles() {
+#if defined(_WIN32)
+        if (!use_iocp_ || iocp_ == nullptr) return;
+        std::unique_lock<std::mutex> lk(mu_);
+        if (quit_) return;
+        const uint64_t target = ++flush_gen_;
+        lk.unlock();
+        PostQueuedCompletionStatus(iocp_, 0, kWakeKey, nullptr);
+        lk.lock();
+        flush_cv_.wait(lk, [&] { return quit_ || flush_done_ >= target; });
 #endif
     }
     bool iocp_active() const {
@@ -427,7 +442,7 @@ private:
             wchar_t path[4096];
             const DWORD plen = GetFinalPathNameByHandleW((HANDLE) f, path, 4096, FILE_NAME_NORMALIZED);
             HANDLE ph = (plen > 0 && plen < 4096)
-                            ? CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            ? CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr)
                             : INVALID_HANDLE_VALUE;
             if (ph != INVALID_HANDLE_VALUE && CreateIoCompletionPort(ph, iocp_, kIoKey, 0) != nullptr) {
@@ -494,6 +509,21 @@ private:
             }
 
             if (inflight == 0) {
+                uint64_t flush_target = 0;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (flush_gen_ > flush_done_) flush_target = flush_gen_;
+                }
+                if (flush_target != 0) {
+                    for (const auto& kv : bound_fds) CloseHandle(kv.second);
+                    bound_fds.clear();
+                    bad_fds.clear();
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        flush_done_ = flush_target;
+                    }
+                    flush_cv_.notify_all();
+                }
                 std::lock_guard<std::mutex> lk(mu_);
                 if (quit_ && q_.empty() && pq_.empty()) return;
                 if (!q_.empty() || !pq_.empty()) continue;
@@ -570,6 +600,8 @@ private:
     int iocp_qd_pre_ = 16;
     std::atomic<int> iocp_inflight_{0};
     std::deque<Job> mq_;
+    std::condition_variable flush_cv_;
+    uint64_t flush_gen_ = 0, flush_done_ = 0;
 #endif
     std::vector<std::thread> th_;
     std::mutex mu_, done_mu_;

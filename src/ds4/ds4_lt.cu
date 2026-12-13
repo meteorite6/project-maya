@@ -9,6 +9,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -414,15 +415,18 @@ struct CuKey {
 
 struct CuPick {
     bool ok = false;
+    size_t ws_req = 0;
     cublasLtMatmulAlgo_t algo{};
 };
 
 struct CuDev {
     std::mutex mu;
-    bool tried = false, live = false;
+    std::atomic<bool> tried{false};
+    bool live = false;
     cublasLtHandle_t h = nullptr;
     float* d_scales = nullptr;   // 32 slots * 2 floats = 256 bytes (slot 31 = cached const scale)
     float cached_const = 0.0f;
+    bool has_cached_const = false;
     std::map<CuKey, CuPick> algos;
 };
 
@@ -432,17 +436,22 @@ CuDev* ensure_cu_dev() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return nullptr;
     CuDev& d = g_cu[dev];
-    if (!d.tried) {
+    if (!d.tried.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(d.mu);
-        if (!d.tried) {
-            d.tried = true;
+        if (!d.tried.load(std::memory_order_relaxed)) {
             cudaDeviceProp prop{};
             const bool arch_ok = cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
                                  (prop.major > 8 || (prop.major == 8 && prop.minor >= 9));
-            if (arch_ok && cublasLtCreate(&d.h) == CUBLAS_STATUS_SUCCESS &&
-                cudaMalloc(&d.d_scales, 64 * sizeof(float)) == cudaSuccess) {
-                d.live = true;
+            if (arch_ok && cublasLtCreate(&d.h) == CUBLAS_STATUS_SUCCESS) {
+                if (cudaMalloc(&d.d_scales, 64 * sizeof(float)) == cudaSuccess) {
+                    d.live = true;
+                } else {
+                    (void) cudaGetLastError();
+                    cublasLtDestroy(d.h);
+                    d.h = nullptr;
+                }
             }
+            d.tried.store(true, std::memory_order_release);
         }
     }
     return d.live ? &d : nullptr;
@@ -501,7 +510,7 @@ bool fp8_gemm_impl(void* stream,
     {
         std::lock_guard<std::mutex> lk(d.mu);
         auto it = d.algos.find(key);
-        if (it != d.algos.end()) {
+        if (it != d.algos.end() && (!it->second.ok || ws_bytes >= it->second.ws_req)) {
             pick = it->second;
         } else {
             cublasLtMatmulPreference_t pref = nullptr;
@@ -510,13 +519,15 @@ bool fp8_gemm_impl(void* stream,
                 cublasLtMatmulHeuristicResult_t heur{};
                 int returned = 0;
                 if (cublasLtMatmulAlgoGetHeuristic(d.h, desc, Ad, Bd, Cd, Cd, pref, 1, &heur, &returned) == CUBLAS_STATUS_SUCCESS &&
-                    returned > 0 && heur.state == CUBLAS_STATUS_SUCCESS) {
+                    returned > 0 && heur.state == CUBLAS_STATUS_SUCCESS && heur.workspaceSize <= ws_bytes) {
                     pick.ok = true;
+                    pick.ws_req = heur.workspaceSize;
                     pick.algo = heur.algo;
                 }
                 cublasLtMatmulPreferenceDestroy(pref);
             }
-            d.algos.emplace(key, pick);
+            if (it == d.algos.end()) d.algos.emplace(key, pick);
+            else if (pick.ok && (!it->second.ok || pick.ws_req < it->second.ws_req)) it->second = pick;
         }
     }
     if (!pick.ok) {
@@ -555,22 +566,25 @@ float* fp8_scale_slot(int slot) {
 }
 
 float* fp8_const_scale(float val, void* stream) {
+    (void) stream;
     CuDev* d = ensure_cu_dev();
     if (d == nullptr) return nullptr;
     float* ptr = d->d_scales + 31 * 2;
-    if (d->cached_const != val) {
-        std::lock_guard<std::mutex> lk(d->mu);
-        if (d->cached_const != val) {
-            cudaMemcpyAsync(ptr, &val, sizeof(float), cudaMemcpyHostToDevice, (cudaStream_t) stream);
-            d->cached_const = val;
+    std::lock_guard<std::mutex> lk(d->mu);
+    if (!d->has_cached_const || d->cached_const != val) {
+        d->cached_const = val;
+        if (cudaMemcpy(ptr, &d->cached_const, sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
         }
+        d->has_cached_const = true;
     }
     return ptr;
 }
 
 void fp8_quant_f16(const uint16_t* src, int rows, int cols, int lds,
                    uint8_t* dst, int ldd, float* d_slot, void* stream) {
-    if (rows <= 0 || cols <= 0 || d_slot == nullptr) return;
+    if (rows <= 0 || cols <= 0 || (cols & 7) != 0 || (lds & 7) != 0 || (ldd & 7) != 0 || d_slot == nullptr) return;
     cudaStream_t s = (cudaStream_t) stream;
     cudaMemsetAsync(d_slot + 1, 0, sizeof(float), s);
     const size_t total8 = (size_t) rows * (size_t) (cols >> 3);

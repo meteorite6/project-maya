@@ -127,6 +127,7 @@ public:
             guess_q_.clear();
         }
         q_cv_.notify_all();
+        reopen_cv_.notify_all();
         for (std::thread& t : th_) t.join();   // (a read under way ends first: it writes into a chunk)
         for (const Chunk& c : retired_pinned_) {
             if (c.dev_ptr != nullptr && cfg_.unmap_chunk) cfg_.unmap_chunk(c.ptr);
@@ -269,10 +270,11 @@ public:
     /// so the OS handle count drops to zero and NTFS tears down the mapped section).
     void flush_handles() {
         std::unique_lock<std::mutex> lk(q_mu_);
+        if (quit_ || th_.empty()) return;
         reopen_ack_ = 0;
         reopen_gen_.fetch_add(1, std::memory_order_release);
         q_cv_.notify_all();
-        reopen_cv_.wait(lk, [&] { return reopen_ack_ >= th_.size(); });
+        reopen_cv_.wait(lk, [&] { return quit_ || reopen_ack_ >= th_.size(); });
     }
     void set_buf_fds(const std::vector<os::fd_t>& buf, const std::vector<os::fd_t>& direct = {}) {
         {

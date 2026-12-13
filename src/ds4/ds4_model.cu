@@ -2826,9 +2826,13 @@ struct Model::Impl {
         for (std::thread& t : cache_ths)
             if (t.joinable()) t.join();
         if (ram_th.joinable()) ram_th.join();
-        if (store)   // (the RAM store goes after this body: a run's copies still queued out of its slots end first)
-            for (auto& c : chunks)
-                if (c) c->io.reset();
+        // Stop chunk I/O and RAM-copy workers before freeing ram_chunks or destroying store.
+        for (auto& c : chunks) {
+            if (c) {
+                c->io.reset();
+                c->mem_io.reset();
+            }
+        }
         for (size_t i = 0; i < ram_chunks.size(); ++i) {
             if (i < zc_chunk.size() && zc_chunk[i]) cudaHostUnregister(ram_chunks[i]);
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
@@ -5953,12 +5957,16 @@ struct Model::Impl {
                 if (!keep[i] && i < pk.maps.size() && pk.maps[i].first != nullptr) ++dropped;
             if (all_mtp_res) {
                 store->flush_handles();
+                for (auto& cp : chunks)
+                    if (cp && cp->io) cp->io->flush_handles();
                 pk.drop_views();
                 store->set_buf_fds(pk.pfds, pk.dfds);
                 views = false;
                 std::fprintf(stderr, "ds4: no view of the model's files after the load: unbuffered reads at the drive's rate\n");
             } else if (dropped > 0) {
                 store->flush_handles();
+                for (auto& cp : chunks)
+                    if (cp && cp->io) cp->io->flush_handles();
                 pk.drop_views_files(keep);
                 store->set_buf_fds(pk.pfds, pk.dfds);
                 std::fprintf(stderr, "ds4: dropped views on %d trunk expert file(s) after load: unbuffered overlapped direct reads enabled\n",
@@ -10904,11 +10912,7 @@ struct Model::Impl {
                     }
                 cudaGetLastError();
             }
-            if (!streams && store && store->pinned()) {   // (no layer streams: nothing pulls the store's slots either)
-                gb += (double) store->pinned_bytes() / 1e9;
-                store->unpin_all();
-            }
-            std::fill(zc_slot.begin(), zc_slot.end(), 0);
+            std::fill(zc_slot.begin(), zc_slot.end(), (char) 0);
             if (!streams && store && store->pinned()) {   // (no layer streams: nothing pulls the store's slots either)
                 gb += (double) store->pinned_bytes() / 1e9;
                 store->unpin_all();
@@ -15234,7 +15238,7 @@ struct Model::Impl {
                         store->guess(j, e);
                         continue;
                     }
-                    if (n.lay.fmt == gg::kFmtMXFP4)
+                    if (views && n.lay.fmt == gg::kFmtMXFP4)
                         for (int q = 0; q < 3; ++q) pf_want.push_back({mx_mat(n, e, q), mx_part_bytes(n, q)});
                     else if (!(e < (int) n.esplit.size() && n.esplit[(size_t) e]))   // (EXL3: its file region; one
                         pf_want.push_back({file_part(n, e), n.region_bytes[(size_t) e]});   //  across two files: none)
@@ -23318,9 +23322,12 @@ struct Model::Impl {
         std::vector<int> cold;
         const int n_read = std::min(8, c.S), n_cpu = 8;
         for (int e = 0; e < l.n_exp && (int) cold.size() < n_read + n_cpu; ++e) {
-            if (l.slot[(size_t) e] >= 0 || (!l.ram.empty() && l.ram[(size_t) e] >= 0)) continue;
+            if (l.slot[(size_t) e] >= 0 || (!l.ram.empty() && l.ram[(size_t) e] >= 0) ||
+                (store && store->has(l.il, e)))
+                continue;
             bool res = false;
-            for (int r = 0; r < 3; ++r) res = res || os::resident_sampled(mx_mat(l, e, r), mx_part_bytes(l, r), 4);
+            if (views)
+                for (int r = 0; r < 3; ++r) res = res || os::resident_sampled(mx_mat(l, e, r), mx_part_bytes(l, r), 4);
             if (!res) cold.push_back(e);
         }
         if ((int) cold.size() >= n_read + n_cpu) {

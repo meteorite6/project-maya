@@ -114,6 +114,20 @@ void test_io_queue(bool iocp_direct) {
             fail("expected direct_bytes > 0 under Windows IOCP", 0, 0);
 #endif
         io.clear_prefetch();
+        // Flush cached IOCP handles and verify subsequent reads reopen cleanly.
+        io.flush_handles();
+        std::atomic<int> left2{1};
+        std::atomic<bool> bad2{false};
+        std::memset(dsts[1], 0, raws[1].size() - ((uintptr_t) dsts[1] - (uintptr_t) raws[1].data()));
+        jobs[1].left = &left2;
+        jobs[1].bad = &bad2;
+        io.push(&jobs[1], 1);
+        const auto dl2 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (left2.load(std::memory_order_acquire) > 0 && std::chrono::steady_clock::now() < dl2) io.wait_any(200);
+        const uint64_t lead1 = offs[1] % os::kDirectAlign;
+        if (left2.load() != 0 || bad2.load() ||
+            std::memcmp(dsts[1] + lead1, data.data() + offs[1], (size_t) lens[1]) != 0)
+            fail("IoQueue read after flush_handles failed", left2.load(), bad2.load() ? 1 : 0);
     }
 
     if (dfd != os::kBadFd) os::close_fd(dfd);
