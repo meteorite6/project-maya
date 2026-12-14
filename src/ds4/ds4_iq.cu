@@ -3037,6 +3037,31 @@ bool tc_ok() {
 #endif
 }
 
+#if !defined(MAYA_USE_HIP)
+// Compute capability major * 10 + minor for the current CUDA device (0 if unknown); guards SM80/SM89 MMA kernels.
+static int sm_ver() {
+    static std::atomic<int> known[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    int v = known[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            v = major * 10 + minor;
+        } else {
+            (void) cudaGetLastError();
+            v = -1;
+        }
+        known[dev].store(v, std::memory_order_relaxed);
+    }
+    return v > 0 ? v : 0;
+}
+#endif
+
 // ---------------------------------------------------------------- dispatch
 // F(T) for the type t at run time; false when it is not one of these
 #define DS4_IQ_SWITCH(t, F)          \
@@ -3345,8 +3370,10 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
             return v != nullptr ? std::atoi(v) : 0;
         }();
         if (tc_f16) {
+            const int sm = sm_ver();
             if constexpr ((T == kIQ1_S || T == kIQ2_XXS) && EPI == 0) {
-                const bool use_fp8 = ((T == kIQ1_S && fp8_mode >= 1) || (T == kIQ2_XXS && fp8_mode >= 2)) &&
+                const bool use_fp8 = sm >= 89 &&
+                                     ((T == kIQ1_S && fp8_mode >= 1) || (T == kIQ2_XXS && fp8_mode >= 2)) &&
                                      a.x8 != nullptr && a.x8_sc != nullptr && ((uintptr_t) a.x8 & 15) == 0 && (a.ldx & 15) == 0;
                 if (use_fp8) {
                     static const bool dn_k64 = [] {
@@ -3403,7 +3430,7 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
                 }
             }
             if constexpr ((T == kIQ1_S || T == kIQ1_M || T == kIQ2_XXS) && EPI == 0) {
-                if (sm120_mma && b.xh_vec) {
+                if (sm >= 80 && sm120_mma && b.xh_vec) {
                     if (a.max_rows > BM) {
                         static std::atomic<bool> carve_m2{false};
                         if (!carve_m2.exchange(true, std::memory_order_relaxed))

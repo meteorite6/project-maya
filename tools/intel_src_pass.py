@@ -420,7 +420,7 @@ KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1292, 2544, 3558, 4152, 4728),
                  "src/hy4/hy4_kernels.cuh": (363,),
                  "src/hy4/hy4_model.cu": (639, 2054, 3589, 3706, 8287),
                  "src/hy4/hy4_vision.cu": (410, 439, 731, 760, 774),
-                 "src/ds4/ds4_iq.cu": (3, 516, 534, 2203, 2232, 2238, 2556)})
+                 "src/ds4/ds4_iq.cu": (3, 704, 722, 3311, 3341, 3347, 3772)})
 
 
 def patch_sites(lines: list, name: str) -> dict:

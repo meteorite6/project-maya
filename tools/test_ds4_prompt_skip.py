@@ -161,6 +161,7 @@ struct Chunk {
 struct Run { std::vector<int> T; int yoco = -1; std::vector<int> ck; };
 struct Model {
     int spec_k = -1, spec_il = -1, spec_T = -1;
+    void flow_pre_init(Chunk&) {}
     void flow_spec(Chunk&, int k, int il, int T) { spec_k = k; spec_il = il; spec_T = T; }
     bool flow_pump(Chunk&, std::string&) { return true; }
 ROWS
