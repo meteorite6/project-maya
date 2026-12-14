@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>DeepSeek-V4.1-Flash (748 B) single-GPU &amp; Windows/Blackwell performance fork of <a href="https://github.com/mw00/project-maya">Project Maya</a></b><br>
-  Bit-exact FP32-accum lossless prefill (<code>DS4_FAT_ROWS=32</code> + int8 TC indexer) · Windows IOCP &amp; adaptive live-RAM/WDDM PIN guard · Bit-exact AVX-512 VNNI CPU-lane kernels · 3-tier launch presets
+  Strict FP32-accum lossless prefill (<code>DS4_FAT_ROWS=32</code> + int8 TC indexer) · Windows IOCP &amp; adaptive live-RAM/WDDM PIN guard · Bit-exact AVX-512 VNNI CPU-lane kernels · 3-tier launch presets
 </p>
 
 <p align="center">
@@ -21,11 +21,11 @@
 
 ## What `ds4-perf` Adds Over Upstream `maya-ds4`
 
-### 1. Strict Lossless Prefill Pipeline (FP32 Accumulation, Bit-Exact Logits)
-All 3 default presets run **100% strict lossless FP32 accumulation** (`DS4_GEMM_F16=0`, `DS4_DENSE_FP8=0`, `DS4_ATTN_FP8=0`, `DS4_IQ_FP8=0`, `DS4_YOCO_CONE=0`), verified at `max_abs = 0.000000e+00` across 16.8M FP32 logits against the pre-optimization baseline:
+### 1. Strict Lossless Prefill Pipeline (FP32 Accumulation)
+All 3 default presets run **100% strict lossless FP32 accumulation** (`DS4_GEMM_F16=0`, `DS4_DENSE_FP8=0`, `DS4_ATTN_FP8=0`, `DS4_IQ_FP8=0`, `DS4_YOCO_CONE=0`), verified at `max_abs = 0.000000e+00` in fixed-order parity tests against the pre-optimization baseline (set `MAYA_DS4_LANE_PARITY=1` if you also need strict cross-run 0-ULP determinism independent of async prefetch order and fused reduction order):
 - **Busy-Expert Tensor Core GEMMs (`DS4_FAT_ROWS=32`) & Int8 Tensor Core Indexer (`DS4_INDEX_TC=1`)**: Lowers the FP16-weight/FP32-accum busy-expert GEMM threshold to 32 rows and accelerates Lightning Indexer scoring on int8 Tensor Cores with exact accumulation.
 - **Medium & Long Prompt Ring Borrowing + Prefetch (`DS4_BORROW_RING=128`, `T >= 256`)**: Extends `borrow_begin`, `flow_pre_init`, and `ram_cap` down to medium prompts (`256–1023` tokens), eliminating ring starvation on short/medium turns (+10%–14% prefill speedup) while keeping full `128`-slot ring borrowing for `8K–32K+` prompts (**2.54×–2.60× faster 32K prefill**).
-- **Exact `hc_post` FMA Parity & Kernel Fusion (`src/ds4/ds4_kernels.cu`)**: Vectorized `hc_post_inplace_vec4_kernel` and fused `hc_post_and_mix_kernel` matching reference FP32 FMA order bit-for-bit.
+- **Fused FP32 `hc_post_and_mix` Kernel (`src/ds4/ds4_kernels.cu`)**: Vectorized `hc_post_inplace_vec4_kernel` (matching reference FMA order) and fused FP32 `hc_post_and_mix_kernel` (automatically bypassed when `MAYA_DS4_LANE_PARITY=1`).
 - *(Optional experimental lower-precision paths such as `DS4_GEMM_F16=1`, `DS4_IQ_FP8=1`, `DS4_DENSE_FP8=1`, and `DS4_ATTN_FP8=1` remain available opt-in for users who explicitly prefer speed over strict FP32 accumulation, and are disabled in all default presets.)*
 
 ### 2. Windows WDDM, IOCP Direct I/O & Adaptive Live-RAM / PIN Guard
@@ -63,7 +63,7 @@ See **[docs/DS4_TIERS.md](docs/DS4_TIERS.md)** for full English & Chinese instru
 
 | Tier | Policy | Preset File | Best For |
 |---|---|---|---|
-| **Tier A — Lossless** | All 6 routed experts computed, zero skipping, strict FP32 acc | [`ds4-tier-a-lossless.json`](docs/presets/ds4-tier-a-lossless.json) | Strict bit-for-bit trunk parity |
+| **Tier A — Lossless** | All 6 routed experts computed, zero skipping, strict FP32 acc | [`ds4-tier-a-lossless.json`](docs/presets/ds4-tier-a-lossless.json) | Full-precision lossless trunk math (`+ MAYA_DS4_LANE_PARITY=1` for 0-ULP determinism) |
 | **Tier B — Balanced (Recommended)** | Skips ultra-low-weight cold experts from layer 4+, hard floor `>= 3` experts/token | [`ds4-tier-b-balanced.json`](docs/presets/ds4-tier-b-balanced.json) | Daily driver: near-lossless quality with major speedup |
 | **Tier C — Turbo** | Aggressive low-weight + top-p skipping from layer 2+, floor `>= 2` experts/token | [`ds4-tier-c-turbo.json`](docs/presets/ds4-tier-c-turbo.json) | Maximum throughput with strict FP32 precision |
 
@@ -115,6 +115,8 @@ Clean, self-contained slices of this work are being upstreamed to [`mw00/project
 | `pr/spec-suffix-drafter-dynamic` | [#1715](https://github.com/mw00/project-maya/pull/1715) | Open | Compact dynamic grow/shrink `SuffixDrafter` allocation |
 | `pr/ds4-store-classes-and-pin` | [#1716](https://github.com/mw00/project-maya/pull/1716) | Open | Per-layer `ExpertStore` size classes and opt-in `DS4_STORE_PIN` zero-copy RAM store |
 | `pr/ds4-win-direct-io-iocp-wddm` | [#1717](https://github.com/mw00/project-maya/pull/1717) | Open | Windows overlapped direct I/O, opt-in IOCP `IoQueue`, `Pool` chunking, and WDDM small-H2D kernels |
+| `pr/iq1v-iq1s-dpbusd-speedup` | [#1719](https://github.com/mw00/project-maya/pull/1719) | Open | Restore AVX-512 VNNI `dpbusd` + `vpshufb` speed on `IQ1_S` CPU-lane rows (~1.9×–2.3× faster, bit-exact) |
+| `pr/ds4-iq-args-pad-graphs` | [#1720](https://github.com/mw00/project-maya/pull/1720) | Open | Eliminate implicit padding bytes in `iq::Args` and `iq::MvJob` for deterministic `MAYA_DS4_GRAPHS` audits |
 
 ---
 
@@ -122,7 +124,7 @@ Clean, self-contained slices of this work are being upstreamed to [`mw00/project
 
 本仓库的默认分支 **`ds4-perf`** 已同步至上游 [**Project Maya (`mw00/project-maya`)**](https://github.com/mw00/project-maya) **`v1.2.16`**，面向 **DeepSeek-V4.1-Flash (748B)** 深度打磨单卡与 Windows / Blackwell 性能优化（原上游 `main` 分支保持干净同步，完整原版说明见 [main 分支 README](https://github.com/meteorite6/project-maya/blob/main/README.md)）：
 
-- **100% 严格无损 Prefill 加速（全 FP32 累加，逐位对齐基线）**：`DS4_FAT_ROWS=32` 热门专家 Tensor Core GEMM、`DS4_INDEX_TC=1` int8 Tensor Core 索引器、`DS4_BORROW_RING=128` 与中短提示词（`256–1023` tok）环借用/预取，以及逐位对齐 FMA 顺序的 `hc_post` 融合内核，32K Prefill 提速 **2.54×–2.60×**（`34.0s → 13.1–13.4s`）。
+- **100% 严格无损 Prefill 加速（全 FP32 累加）**：`DS4_FAT_ROWS=32` 热门专家 Tensor Core GEMM、`DS4_INDEX_TC=1` int8 Tensor Core 索引器、`DS4_BORROW_RING=128` 与中短提示词（`256–1023` tok）环借用/预取，以及 FP32 `hc_post_and_mix` 融合内核（需要跨运行 0-ULP 逐位复现时开启 `MAYA_DS4_LANE_PARITY=1` 即可自动切换确定性归约与 `acc64` 累加），32K Prefill 提速 **2.54×–2.60×**（`34.0s → 13.1–13.4s`）。
 - **Windows IOCP 异步直读与自适应内存/锁页保护**：`DS4_IO_IOCP=1` 解耦 RAM/NVMe 流水线、`DS4_NO_VIEW=1` 绕过 NTFS 页缓存、自适应实时 RAM & WDDM PIN guard（96 GB 内存自动稳定锁页 ~71.5 GB 并保留 ~8.5 GB 物理内存余量，杜绝换页与锁页卡顿）、精简显存暂存区（`DS4_RING_MB=32`, `DS4_W16_MB=36`，16 GB 显存多驻留至 672 个专家）及 `ExpertStore` 防死锁修复。
 - **Decode 协同加速与调度修复**：逐位无损 AVX-512 VNNI `IQ1_S`/`IQ1_M`/`IQ2_XXS` CPU 核（F16C + `_mm512_dpbusd_epi32`）、仅对已锁页专家启用 PCIe 零拷贝流式传输、防止磁盘 miss 污染 `lane_note`/`ab[1]`，以及投机解码窗口内 CPU/Stream 对称重测（`DS4_WIN_CPU_SLOPE=0.15`）。
 - **三档即用预设（Tier A 无损 / Tier B 均衡推荐 / Tier C 极速）**：完整中文参数与不同内存/显存/显卡架构的适配对照表请直接查看 **[docs/DS4_TIERS.md](docs/DS4_TIERS.md#中文适配说明)**。

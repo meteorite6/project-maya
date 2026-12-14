@@ -27,7 +27,7 @@ Ready-to-edit JSON config templates live in [`docs/presets/`](presets/):
 
 | Tier | Expert Routing Policy | Key Env Overrides | When to Use |
 |---|---|---|---|
-| **Tier A — Lossless** | All 6 routed experts computed (`--experts 6`, zero skipping, strict FP32 acc) | `MAYA_DS4_DSPARK_CUM=0.18` (no skip vars) | Strictest bit-for-bit trunk parity (`max_abs = 0.0` vs baseline) |
+| **Tier A — Lossless** | All 6 routed experts computed (`--experts 6`, zero skipping, strict FP32 acc) | `MAYA_DS4_DSPARK_CUM=0.18` (no skip vars) | Full-precision lossless trunk math (add `MAYA_DS4_LANE_PARITY=1` if you also need strict cross-run 0-ULP determinism) |
 | **Tier B — Balanced (Recommended)** | Skips only ultra-low-weight cold experts from layer 4+, **hard floor of >= 3 top experts per token** | `MAYA_DS4_DSPARK_CUM=0.18`<br>`MAYA_DS4_DISK_SKIP_FROM=4`<br>`MAYA_DS4_DISK_SKIP_W=0.25`<br>`MAYA_DS4_RAM_SKIP_W=0.16`<br>`MAYA_DS4_SKIP_KEEP_MIN=3` | Daily default: near-lossless PPL with major speed gain |
 | **Tier C — Turbo** | Aggressive low-weight & top-p expert skipping from layer 2+, **floor of >= 2 top experts** | `MAYA_DS4_DSPARK_CUM=0.16`<br>`MAYA_DS4_DISK_SKIP_FROM=2`<br>`MAYA_DS4_DISK_SKIP_W=0.30`<br>`MAYA_DS4_RAM_SKIP_W=0.19`<br>`MAYA_DS4_SKIP_KEEP_MIN=2`<br>`MAYA_DS4_SKIP_TOPP=0.50` | Maximum throughput while keeping strict FP32 math |
 
@@ -47,7 +47,7 @@ With `DS4_STORE_PIN=1`, `DS4_RAM_HEADROOM_GB=9`, and `DS4_PIN_HEADROOM_GB=9` (an
 | **128 GB+ RAM** | `96`–`114` | `9` / `9` | Holds nearly all routed experts in RAM; Linux has no WDDM pin ceiling |
 
 ### 2. GPU Architecture & Strict Precision
-- **Default (`DS4_GEMM_F16=0`, `DS4_IQ_FP8=0`, `DS4_DENSE_FP8=0`, `DS4_ATTN_FP8=0`, `DS4_YOCO_CONE=0`)**: Works on all CUDA GPUs with **strict FP32 accumulation** (`DS4_FAT_ROWS=32` + `DS4_INDEX_TC=1` give 2.5×+ prefill speedup with `max_abs = 0.0` logit parity).
+- **Default (`DS4_GEMM_F16=0`, `DS4_IQ_FP8=0`, `DS4_DENSE_FP8=0`, `DS4_ATTN_FP8=0`, `DS4_YOCO_CONE=0`)**: Works on all CUDA GPUs with **strict FP32 accumulation** (`DS4_FAT_ROWS=32` + `DS4_INDEX_TC=1` give 2.5×+ prefill speedup with lossless FP32 math; add `MAYA_DS4_LANE_PARITY=1` when you need strict cross-run 0-ULP bit-for-bit reproducibility independent of async prefetch order).
 - **Optional experimental lower-precision prefill**: Only if you explicitly want extra prefill speed at the cost of FP16/FP8 accumulation drift on `sm_80+` / Blackwell `sm_120`, you can experiment with `DS4_GEMM_F16=1` or FP8 flags (off by default in all presets).
 
 ### 3. GPU VRAM (`--prefill-chunk`, `DS4_RING_MB`, `DS4_W16_MB`, `DS4_DRAFT_VRAM`)
@@ -86,7 +86,6 @@ DS4_PROF=0
 DS4_MARKOV_Q8=1
 DS4_HEAD_COLS=16
 DS4_DRAFT_VRAM=32,24,16
-DS4_DRAFT_RAM=1
 DS4_COPY_GB=0
 DS4_RING_MB=32
 DS4_W16_MB=36
@@ -127,7 +126,10 @@ DS4_PRE_SLOTS=128
 DS4_PRE_Q=0.85
 DS4_STREAM_TOKEN_AB=0
 DS4_WIN_CPU_SLOPE=0.15
+DS4_CPU_FLOW=0
+MAYA_DS4_LANE_LPT=0
 ```
+*(Note: `DS4_COPY_GB=0` keeps RAM free for `--ssd-cache`; `DS4_DRAFT_RAM=1` only prioritizes MTP experts when `DS4_COPY_GB > 0`.)*
 
 ---
 
@@ -137,7 +139,7 @@ DS4_WIN_CPU_SLOPE=0.15
 
 ```powershell
 $env:DS4_PROF="0"; $env:DS4_MARKOV_Q8="1"; $env:DS4_HEAD_COLS="16"
-$env:DS4_DRAFT_VRAM="32,24,16"; $env:DS4_DRAFT_RAM="1"
+$env:DS4_DRAFT_VRAM="32,24,16"
 $env:DS4_COPY_GB="0"; $env:DS4_RING_MB="32"; $env:DS4_W16_MB="36"; $env:DS4_WARM_GB="0.0"
 $env:DS4_STORE_PIN="1"; $env:DS4_STORE_UNBUFFERED="1"; $env:DS4_NO_VIEW="1"
 $env:DS4_STORE_AHEAD="0"; $env:DS4_STORE_GROW_GB="8"; $env:DS4_STORE_FLOOR_GB="6"
@@ -152,6 +154,7 @@ $env:DS4_FAT_ROWS="32"; $env:DS4_INDEX_TC="1"; $env:DS4_BORROW_RING="128"
 $env:DS4_IO_IOCP="1"; $env:DS4_IO_QD="24"; $env:DS4_IO_QD_PRE="16"
 $env:DS4_STAGE_SLOTS="64"; $env:DS4_PRE_SLOTS="128"; $env:DS4_PRE_Q="0.85"
 $env:DS4_STREAM_TOKEN_AB="0"; $env:DS4_WIN_CPU_SLOPE="0.15"
+$env:DS4_CPU_FLOW="0"; $env:MAYA_DS4_LANE_LPT="0"
 
 # Tier B (Balanced — Recommended)
 $env:MAYA_DS4_DSPARK_CUM="0.18"
