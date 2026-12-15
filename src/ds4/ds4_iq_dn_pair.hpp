@@ -22,9 +22,12 @@ constexpr bool dn_pair_type_ok(int type, int ne, int iq3_xxs, int iq3_s) {
 }
 
 // Compile-time type/NE eligibility for down_kernel PAIR (RW=4, LPR=8) on IQ1_S / IQ2_* (bit-exact to RW=2;
-// default-on unless MAYA_IQ_DN_PAIR=0, matching IQ3_XXS's NE=2..8 gate).
+// default-on unless MAYA_IQ_DN_PAIR=0). Capped to keep REG <= 80 and STACK == 0 on sm_120 (IQ1_S NE=6 hits 112 regs;
+// IQ2_S NE=5 spills 16 B and NE=6 hits 110 regs).
 constexpr bool dn_pair_iq2_type_ok(int type, int ne, int iq2_xxs, int iq2_xs, int iq2_s, int iq1_s) {
-    return (type == iq2_xxs || type == iq2_xs || type == iq2_s || type == iq1_s) && ne > 1 && ne <= 8;
+    return ((type == iq2_xxs || type == iq2_xs) && ne > 1 && ne <= 6) ||
+           (type == iq1_s && ne > 1 && ne <= 5) ||
+           (type == iq2_s && ne > 1 && ne <= 4);
 }
 
 // Runtime shape guard: PAIR eliminates RW=2's 8-lane tail idle cycle only when n_ff's 32-value sub-blocks

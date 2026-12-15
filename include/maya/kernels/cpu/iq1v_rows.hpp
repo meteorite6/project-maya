@@ -11,10 +11,14 @@ namespace maya::kernels::cpu::iq1v {
 
 /// True when this build compiled the AVX-512 VNNI (F/BW/VL/DQ/VNNI + BMI2) IQ1_S / IQ1_M kernels.
 bool vnni_ok();
-/// True when this build compiled the AVX-512 VBMI+BITALG+VNNI IQ2_XXS / IQ2_S kernels.
+/// True when this build compiled the AVX-512 VBMI+BITALG+VNNI IQ2_* kernels.
 bool z512_ok();
+/// True when this build compiled the AVX-512 VBMI+BITALG+VNNI IQ2_XXS kernel and its 2-bit grid table validated.
+bool iq2xxs_ok();
 /// True when this build compiled the AVX-512 VBMI+BITALG+VNNI IQ2_XS kernel and its 2-bit grid table validated.
 bool iq2xs_ok();
+/// True when this build compiled the AVX-512 VBMI+BITALG+VNNI IQ2_S kernel and its 2-bit grid table validated.
+bool iq2s_ok();
 
 /// Fused gate/up + SiLU (optional pre-SiLU clamp when limit > 0) for rows [r0, r1) and nt tokens.
 /// fma_mode: bit 0 = FMA in block delta accumulation (IQ1_S), bit 1 = FMA in final delta combine (IQ1_S / IQ1_M).

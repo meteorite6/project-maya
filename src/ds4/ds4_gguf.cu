@@ -1878,6 +1878,28 @@ bool q8_tc_dev() {
     return false;
 #endif
 }
+template <auto K>
+void q8_tc_carve(cudaStream_t s) {
+#if !defined(MAYA_USE_HIP)
+    static std::atomic<signed char> done[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (done[dev].load(std::memory_order_relaxed) != 0) return;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return;
+    }
+    (void) cudaFuncSetAttribute(K, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    (void) cudaGetLastError();
+    done[dev].store(1, std::memory_order_relaxed);
+#else
+    (void) s;
+#endif
+}
 // the tensor-core BF16 GEMV's jobs: k a multiple of 64, rows and activations 16-byte aligned (the activations' column
 // stride a multiple of 4 floats when there are 2+ columns; a lone column never reads it), at most 16 columns
 bool bf16_tc_ok(const BfJobs& J, int nj) {
@@ -1928,12 +1950,15 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
             return v != nullptr ? std::atoi(v) : 0;
         }();
         if (vec && tc > 0 && (NC >= 4 || (tc >= 2 && NC == 2)) && q8_tc_ok(J, nj) && q8_tc_dev()) {
-            if ((max_n + 31) / 32 * nj >= 128)
+            if ((max_n + 31) / 32 * nj >= 128) {
+                q8_tc_carve<q8_mv_tc_kernel<NC, 2, 2, 16>>(s);
                 pdl_launch(q8_mv_tc_kernel<NC, 2, 2, 16>, dim3((unsigned) ((max_n + 31) / 32), (unsigned) nj), 256,
                            (size_t) q8_tc_smem<2, 2, 16>(), s, J);
-            else
+            } else {
+                q8_tc_carve<q8_mv_tc_kernel<NC, 1, 2, 32>>(s);
                 pdl_launch(q8_mv_tc_kernel<NC, 1, 2, 32>, dim3((unsigned) ((max_n + 15) / 16), (unsigned) nj), 256,
                            (size_t) q8_tc_smem<1, 2, 32>(), s, J);
+            }
         } else if (vec) pdl_launch(q8_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
         else pdl_launch(q8_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
     } else {

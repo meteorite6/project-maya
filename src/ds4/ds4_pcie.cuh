@@ -5,9 +5,19 @@
 // alone (its one translation unit), and the tests.
 #pragma once
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <cuda_runtime.h>
+#if defined(_MSC_VER) && !defined(__CUDA_ARCH__)
+#include <intrin.h>
+#endif
 
 #include "ds4_pdl.cuh"   // (raw_launch / the graphs hook: the lane's pulls journal like every launch)
 
@@ -22,7 +32,7 @@ constexpr int kSlots = 16;          // a pull's streamed experts at most (a wind
 struct Pull {
     unsigned seq;
     unsigned done;
-    unsigned pad[2];   // pad[0]: pre_ready bitmask (bit i: ready[i][0..2] == seq && bad[i] == 0 before seq)
+    unsigned pad[2];   // pad[0]: pre_ready bitmask; pad[1]: skip_copy bitmask (dst[i] already holds complete expert in VRAM)
     unsigned long long src[kSlots];
     unsigned ready[kSlots][4];
     unsigned bad[kSlots];
@@ -36,11 +46,13 @@ struct Pull {
 //   [1 .. 3*kSlots]             : per-(slot, matrix) ready seq (or ~seq on bad)
 //   [kPullCnt]                  : blocks-done counter (the last block resets to 0 and sets Pull::done)
 //   [kPullPre]                  : pre_ready bitmask mirrored from Pull::pad[0]
+//   [kPullSkip]                 : skip_copy bitmask mirrored from Pull::pad[1] (already-landed VRAM prefetch slots)
 //   [kPullMeta .. kPullFlags-1] : even-aligned 64-bit pointer cache copied once by block 0 from host Pull:
 //                                 src[kSlots], mat[kSlots][3], dst[kSlots] (5 * kSlots uint64 = 10 * kSlots uint32)
 constexpr int kPullCnt = 1 + kSlots * 3;
 constexpr int kPullPre = kPullCnt + 1;
-constexpr int kPullMeta = (kPullPre + 2) & ~1;
+constexpr int kPullSkip = kPullCnt + 2;
+constexpr int kPullMeta = (kPullSkip + 2) & ~1;
 constexpr int kPullMetaU64 = kSlots * 5;
 constexpr int kPullFlags = kPullMeta + kPullMetaU64 * 2;
 
@@ -94,7 +106,7 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
                                                            int went) {
     __shared__ unsigned long long s_src[kSlots], s_mat[kSlots][3], s_dst[kSlots];
     __shared__ unsigned s_bad[kSlots];
-    __shared__ unsigned s_pre;
+    __shared__ unsigned s_pre, s_skip;
     const int tid = threadIdx.x;
     volatile const Pull* vp = (volatile const Pull*) p;
     volatile unsigned* df = dflag;
@@ -105,8 +117,11 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
             __threadfence_system();
             ((volatile Pull*) p)->t_beg = pull_clock();
             const unsigned pre = vp->pad[0];
+            const unsigned skip = vp->pad[1];
             s_pre = pre;
+            s_skip = skip;
             df[kPullPre] = pre;
+            df[kPullSkip] = skip;
         }
         __syncthreads();
         if (tid < kSlots) {
@@ -124,7 +139,7 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
             s_dst[tid] = ds;
             dm[4 * kSlots + tid] = ds;
             s_bad[tid] = 0u;
-            __threadfence();   // publish dm[] and df[kPullPre] to GPU scope before df[0] = seq
+            __threadfence();   // publish dm[], df[kPullPre], and df[kPullSkip] to GPU scope before df[0] = seq
         }
         __syncthreads();
         if (tid == 0) {
@@ -137,6 +152,7 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
             while (df[0] != seq) pull_nap_backoff(ns);
             __threadfence();
             s_pre = df[kPullPre];
+            s_skip = df[kPullSkip];
         }
         __syncthreads();
         if (tid < kSlots) {
@@ -149,10 +165,11 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
     }
     __syncthreads();
     const unsigned pre_mask = s_pre;
+    const unsigned skip_mask = s_skip;
     const size_t step = (size_t) gridDim.x * blockDim.x;
     const size_t j0 = (size_t) blockIdx.x * blockDim.x + tid;
     for (int i = 0; i < k; ++i) {
-        if (s_src[i] == 0ull) continue;
+        if (s_src[i] == 0ull || ((skip_mask >> i) & 1u) != 0u) continue;
         const bool pre_i = ((pre_mask >> i) & 1u) != 0u;
         for (int r = 0; r < 3; ++r) {
             if (!pre_i) {
@@ -202,7 +219,8 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
         }
     }
     if (blockIdx.x == 0 && tid < k && wplan == nullptr) {
-        const unsigned long long d = s_src[tid] == 0ull || s_bad[tid] ? 0ull : copy ? s_dst[tid] : s_src[tid];
+        const bool sk = ((skip_mask >> tid) & 1u) != 0u;
+        const unsigned long long d = s_src[tid] == 0ull || s_bad[tid] ? 0ull : (copy || sk) ? s_dst[tid] : s_src[tid];
         plan2[tid] = d;
         if (d != 0ull) plan[tid] = d;
     }
@@ -213,7 +231,8 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
         for (int e = tid; e < went; e += blockDim.x) {
             const int i = vp->ent[e];
             if (i < 0 || i >= k || s_src[i] == 0ull || s_bad[i]) continue;
-            wplan[e] = copy ? s_dst[i] : s_src[i];
+            const bool sk = ((skip_mask >> i) & 1u) != 0u;
+            wplan[e] = (copy || sk) ? s_dst[i] : s_src[i];
         }
 }
 
@@ -231,5 +250,435 @@ inline void stream_fetch_win(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vr
     raw_launch(stream_fetch_kernel, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0,
                (unsigned long long*) nullptr, (unsigned long long*) nullptr, kSlots, wplan, T * 8);
 }
+
+constexpr int kAheadBanks = 2;   // ping-pong VRAM banks: bank = target_layer & 1
+constexpr int kAheadMax = 8;     // max prefetched experts per bank
+
+struct AheadItem {
+    int expert = -1;
+    int sto = -1;                // ExpertStore slot to unpin once copy completes or is dropped/failed
+    const void* host[3] = {};    // pinned host pointers (store->mat_of(sto, r), NOT dev_mat_of!)
+    size_t dst_off[3] = {};      // matrix offset inside expert VRAM slot (l.lay.trellis[r])
+    size_t bytes[3] = {};        // matrix byte length (mx_part_bytes(l, r))
+};
+struct AheadJob {
+    int layer = -1;              // target layer (e.g. l + 1)
+    int bank = 0;                // 0 or 1 (target_layer & 1)
+    int n = 0;                   // 0..kAheadMax
+    const volatile unsigned* gate_done = nullptr;   // optional: wait until *gate_done == gate_seq before issuing H2D
+    unsigned gate_seq = 0;
+    AheadItem items[kAheadMax];
+};
+struct AheadHit {
+    int expert = -1;
+    unsigned long long dev_ptr = 0ull;
+};
+struct AheadStats {
+    uint64_t submitted = 0, issued = 0, landed = 0, dropped = 0, failed = 0;
+};
+
+/// Dedicated host Copy-Engine prefetcher for cross-layer `l+1` pinned-RAM experts into a ping-pong VRAM staging buffer
+/// during the idle-PCIe `win_experts + attn + rt+sh` window.  `serve_lane` calls only `submit()` and `probe()` (neither
+/// ever invokes CUDA/WDDM APIs, and `mu_` is never held across any CUDA call or `unpin_fn`).  `submit()` takes ownership
+/// of every `sto >= 0` and guarantees `unpin_fn(sto)` once its H2D event completes or on drop/failure/drain/stop.
+class AheadPrefetcher {
+public:
+    AheadPrefetcher() = default;
+    AheadPrefetcher(const AheadPrefetcher&) = delete;
+    AheadPrefetcher& operator=(const AheadPrefetcher&) = delete;
+    ~AheadPrefetcher() { stop(); }
+
+    bool start(int dev_id, cudaStream_t stream, uint8_t* bank_vram[kAheadBanks], size_t stride, int slots,
+               std::function<void(int)> unpin_fn) {
+        stop();
+        if (stream == nullptr || bank_vram == nullptr || bank_vram[0] == nullptr || bank_vram[1] == nullptr ||
+            stride == 0 || slots < 1 || slots > kAheadMax)
+            return false;
+        if (cudaSetDevice(dev_id) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        for (int q = 0; q < slots; ++q) {
+            if (cudaEventCreateWithFlags(&ev_[q], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                for (int u = 0; u < q; ++u) {
+                    (void) cudaEventDestroy(ev_[u]);
+                    ev_[u] = nullptr;
+                }
+                (void) cudaGetLastError();
+                return false;
+            }
+        }
+        dev_id_ = dev_id;
+        stream_ = stream;
+        bank_vram_[0] = bank_vram[0];
+        bank_vram_[1] = bank_vram[1];
+        stride_ = stride;
+        slots_ = slots;
+        unpin_ = std::move(unpin_fn);
+        quit_ = false;
+        has_pend_ = false;
+        busy_ = false;
+        drain_req_ = false;
+        epoch_ = 0;
+        quit_atomic_.store(false, std::memory_order_relaxed);
+        epoch_atomic_.store(0, std::memory_order_relaxed);
+        for (int b = 0; b < kAheadBanks; ++b) {
+            cur_gen_[b].store(0, std::memory_order_relaxed);
+            for (int q = 0; q < kAheadMax; ++q) {
+                meta_[b][q].layer = -1;
+                meta_[b][q].expert = -1;
+                meta_[b][q].ready_gen.store(0, std::memory_order_relaxed);
+            }
+        }
+        submitted_.store(0, std::memory_order_relaxed);
+        issued_.store(0, std::memory_order_relaxed);
+        landed_.store(0, std::memory_order_relaxed);
+        dropped_.store(0, std::memory_order_relaxed);
+        failed_.store(0, std::memory_order_relaxed);
+        active_.store(true, std::memory_order_release);
+        th_ = std::thread([this] { worker(); });
+        return true;
+    }
+
+    void stop() {
+        if (!active_.load(std::memory_order_acquire) && !th_.joinable()) return;
+        AheadJob old_pend{};
+        bool had_pend = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            quit_ = true;
+            quit_atomic_.store(true, std::memory_order_release);
+            const uint64_t g = ++epoch_;
+            epoch_atomic_.store(g, std::memory_order_release);
+            for (int b = 0; b < kAheadBanks; ++b) cur_gen_[b].store(0, std::memory_order_release);
+            if (has_pend_) {
+                old_pend = pend_;
+                has_pend_ = false;
+                had_pend = true;
+            }
+        }
+        active_.store(false, std::memory_order_release);
+        cv_.notify_all();
+        drain_cv_.notify_all();
+        if (had_pend) {
+            dropped_.fetch_add((uint64_t) old_pend.n, std::memory_order_relaxed);
+            unpin_job(old_pend, 0);
+        }
+        if (th_.joinable()) th_.join();
+        if (cudaSetDevice(dev_id_) == cudaSuccess) {
+            for (int q = 0; q < kAheadMax; ++q) {
+                if (ev_[q] != nullptr) {
+                    (void) cudaEventDestroy(ev_[q]);
+                    ev_[q] = nullptr;
+                }
+            }
+        }
+        (void) cudaGetLastError();
+        stream_ = nullptr;
+        bank_vram_[0] = bank_vram_[1] = nullptr;
+        slots_ = 0;
+        stride_ = 0;
+        unpin_ = nullptr;
+    }
+
+    bool active() const { return active_.load(std::memory_order_acquire); }
+    int slots() const { return slots_; }
+
+    /// Enqueue `job` (called from `serve_lane`; zero CUDA calls).  Supersedes any un-issued pending job.
+    uint64_t submit(const AheadJob& job) {
+        const int lim = std::max(0, std::min(job.n, kAheadMax));
+        if (!active() || job.bank < 0 || job.bank >= kAheadBanks || lim == 0) {
+            for (int q = 0; q < lim; ++q) unpin_one(job.items[q].sto);
+            if (lim > 0) dropped_.fetch_add((uint64_t) lim, std::memory_order_relaxed);
+            return 0;
+        }
+        const int keep = std::min(lim, slots_);
+        AheadJob old_pend{};
+        bool had_pend = false;
+        uint64_t gen = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (quit_) {
+                for (int q = 0; q < lim; ++q) old_pend.items[q] = job.items[q];
+                old_pend.n = lim;
+                had_pend = true;
+            } else {
+                if (has_pend_) {
+                    old_pend = pend_;
+                    had_pend = true;
+                }
+                gen = ++epoch_;
+                epoch_atomic_.store(gen, std::memory_order_release);
+                cur_gen_[job.bank].store(gen, std::memory_order_release);
+                pend_ = job;
+                pend_.n = keep;
+                pend_gen_ = gen;
+                has_pend_ = true;
+                submitted_.fetch_add((uint64_t) keep, std::memory_order_relaxed);
+            }
+        }
+        if (gen != 0) cv_.notify_one();
+        if (had_pend) {
+            dropped_.fetch_add((uint64_t) old_pend.n, std::memory_order_relaxed);
+            unpin_job(old_pend, 0);
+        }
+        if (gen != 0 && lim > keep) {
+            for (int q = keep; q < lim; ++q) unpin_one(job.items[q].sto);
+            dropped_.fetch_add((uint64_t) (lim - keep), std::memory_order_relaxed);
+        }
+        return gen;
+    }
+
+    /// Lock-free query of experts that have already completed H2D copy into `(layer, bank)` for the latest submission.
+    int probe(int layer, int bank, AheadHit* out, int max_out) const {
+        if (!active() || bank < 0 || bank >= kAheadBanks || out == nullptr || max_out <= 0) return 0;
+        const uint64_t cg = cur_gen_[bank].load(std::memory_order_acquire);
+        if (cg == 0) return 0;
+        int found = 0;
+        const int ns = slots_;
+        for (int q = 0; q < ns && found < max_out; ++q) {
+            const SlotState& st = meta_[bank][q];
+            if (st.ready_gen.load(std::memory_order_acquire) == cg && st.layer == layer && st.expert >= 0) {
+                out[found].expert = st.expert;
+                out[found].dev_ptr = (unsigned long long) (bank_vram_[bank] + (size_t) q * stride_);
+                ++found;
+            }
+        }
+        return found;
+    }
+
+    /// Cancel any pending job, wait for any in-flight CE copy to finish and unpin its slots, and invalidate both banks.
+    void drain() {
+        if (!active()) return;
+        AheadJob old_pend{};
+        bool had_pend = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (has_pend_) {
+                old_pend = pend_;
+                has_pend_ = false;
+                had_pend = true;
+            }
+            const uint64_t g = ++epoch_;
+            epoch_atomic_.store(g, std::memory_order_release);
+            for (int b = 0; b < kAheadBanks; ++b) cur_gen_[b].store(0, std::memory_order_release);
+            drain_req_ = true;
+        }
+        cv_.notify_one();
+        if (had_pend) {
+            dropped_.fetch_add((uint64_t) old_pend.n, std::memory_order_relaxed);
+            unpin_job(old_pend, 0);
+        }
+        std::unique_lock<std::mutex> lk(mu_);
+        drain_cv_.wait(lk, [&] { return quit_ || (!busy_ && !has_pend_); });
+        drain_req_ = false;
+    }
+
+    AheadStats stats() const {
+        AheadStats s;
+        s.submitted = submitted_.load(std::memory_order_relaxed);
+        s.issued = issued_.load(std::memory_order_relaxed);
+        s.landed = landed_.load(std::memory_order_relaxed);
+        s.dropped = dropped_.load(std::memory_order_relaxed);
+        s.failed = failed_.load(std::memory_order_relaxed);
+        return s;
+    }
+
+private:
+    struct SlotState {
+        int layer = -1;
+        int expert = -1;
+        std::atomic<uint64_t> ready_gen{0};
+    };
+
+    static void host_pause() {
+#if !defined(__CUDA_ARCH__)
+#if defined(_MSC_VER)
+        _mm_pause();
+#elif defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#endif
+#endif
+    }
+    void unpin_one(int sto) const {
+        if (sto >= 0 && unpin_) unpin_(sto);
+    }
+    void unpin_job(const AheadJob& j, int from) const {
+        for (int q = from; q < j.n; ++q) unpin_one(j.items[q].sto);
+    }
+    void finish_job() {
+        bool wake = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            busy_ = false;
+            wake = drain_req_ && !has_pend_;
+        }
+        if (wake) drain_cv_.notify_all();
+    }
+
+    void worker() {
+        const bool dev_ok = cudaSetDevice(dev_id_) == cudaSuccess;
+        if (!dev_ok) (void) cudaGetLastError();
+        for (;;) {
+            AheadJob j{};
+            uint64_t my_gen = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return quit_ || has_pend_; });
+                if (quit_ && !has_pend_) return;
+                j = pend_;
+                my_gen = pend_gen_;
+                has_pend_ = false;
+                busy_ = true;
+            }
+            if (!dev_ok || quit_atomic_.load(std::memory_order_acquire) ||
+                epoch_atomic_.load(std::memory_order_acquire) != my_gen) {
+                dropped_.fetch_add((uint64_t) j.n, std::memory_order_relaxed);
+                unpin_job(j, 0);
+                finish_job();
+                continue;
+            }
+            bool aborted = false;
+            if (j.gate_done != nullptr) {
+                const auto gt0 = std::chrono::steady_clock::now();
+                for (int it = 0; *j.gate_done != j.gate_seq; ++it) {
+                    if (quit_atomic_.load(std::memory_order_acquire) ||
+                        epoch_atomic_.load(std::memory_order_acquire) != my_gen) {
+                        aborted = true;
+                        break;
+                    }
+                    if ((it & 0xff) == 0xff &&
+                        std::chrono::steady_clock::now() - gt0 > std::chrono::milliseconds(20)) {
+                        aborted = true;
+                        break;
+                    }
+                    std::this_thread::yield();
+                }
+            }
+            if (aborted) {
+                dropped_.fetch_add((uint64_t) j.n, std::memory_order_relaxed);
+                unpin_job(j, 0);
+                finish_job();
+                continue;
+            }
+            int issued = 0;
+            bool slot_ok[kAheadMax] = {};
+            uint8_t* const bank_base = bank_vram_[j.bank];
+            for (int q = 0; q < j.n; ++q) {
+                if (quit_atomic_.load(std::memory_order_acquire) ||
+                    epoch_atomic_.load(std::memory_order_acquire) != my_gen) {
+                    dropped_.fetch_add((uint64_t) (j.n - q), std::memory_order_relaxed);
+                    unpin_job(j, q);
+                    break;
+                }
+                const AheadItem& it = j.items[q];
+                uint8_t* const dst_base = bank_base + (size_t) q * stride_;
+                bool any_ok = false, all_ok = true;
+                for (int r = 0; r < 3; ++r) {
+                    if (it.bytes[r] == 0) continue;
+                    if (it.host[r] == nullptr || it.dst_off[r] > stride_ || it.bytes[r] > stride_ - it.dst_off[r] ||
+                        cudaMemcpyAsync(dst_base + it.dst_off[r], it.host[r], it.bytes[r], cudaMemcpyHostToDevice,
+                                        stream_) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        all_ok = false;
+                        break;
+                    }
+                    any_ok = true;
+                }
+                if (!any_ok) {
+                    if (!all_ok) failed_.fetch_add(1, std::memory_order_relaxed);
+                    unpin_one(it.sto);
+                    if (q + 1 < j.n) {
+                        dropped_.fetch_add((uint64_t) (j.n - (q + 1)), std::memory_order_relaxed);
+                        unpin_job(j, q + 1);
+                    }
+                    break;
+                }
+                if (cudaEventRecord(ev_[q], stream_) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    (void) cudaStreamSynchronize(stream_);
+                    (void) cudaGetLastError();
+                    failed_.fetch_add(1, std::memory_order_relaxed);
+                    unpin_one(it.sto);
+                    if (q + 1 < j.n) {
+                        dropped_.fetch_add((uint64_t) (j.n - (q + 1)), std::memory_order_relaxed);
+                        unpin_job(j, q + 1);
+                    }
+                    break;
+                }
+                if (q == 0) (void) cudaStreamQuery(stream_);   // kick WDDM flush on first expert immediately
+                slot_ok[q] = all_ok;
+                issued = q + 1;
+                issued_.fetch_add(1, std::memory_order_relaxed);
+                if (!all_ok) {
+                    failed_.fetch_add(1, std::memory_order_relaxed);
+                    if (q + 1 < j.n) {
+                        dropped_.fetch_add((uint64_t) (j.n - (q + 1)), std::memory_order_relaxed);
+                        unpin_job(j, q + 1);
+                    }
+                    break;
+                }
+            }
+            if (issued > 1) (void) cudaStreamQuery(stream_);   // flush remaining queued H2D copies under WDDM
+            for (int q = 0; q < issued; ++q) {
+                cudaError_t st = cudaEventQuery(ev_[q]);
+                bool synced_tail = false;
+                while (st == cudaErrorNotReady) {
+                    if (quit_atomic_.load(std::memory_order_acquire) ||
+                        epoch_atomic_.load(std::memory_order_acquire) != my_gen) {
+                        (void) cudaEventSynchronize(ev_[issued - 1]);
+                        (void) cudaGetLastError();
+                        for (int u = q; u < issued; ++u) unpin_one(j.items[u].sto);
+                        synced_tail = true;
+                        break;
+                    }
+                    host_pause();
+                    std::this_thread::yield();
+                    st = cudaEventQuery(ev_[q]);
+                }
+                if (synced_tail) break;
+                if (st == cudaSuccess && slot_ok[q] && !quit_atomic_.load(std::memory_order_acquire) &&
+                    cur_gen_[j.bank].load(std::memory_order_acquire) == my_gen) {
+                    SlotState& ms = meta_[j.bank][q];
+                    ms.layer = j.layer;
+                    ms.expert = j.items[q].expert;
+                    ms.ready_gen.store(my_gen, std::memory_order_release);
+                    landed_.fetch_add(1, std::memory_order_relaxed);
+                } else if (st != cudaSuccess && st != cudaErrorNotReady) {
+                    (void) cudaGetLastError();
+                    failed_.fetch_add(1, std::memory_order_relaxed);
+                }
+                unpin_one(j.items[q].sto);
+            }
+            finish_job();
+        }
+    }
+
+    int dev_id_ = 0;
+    cudaStream_t stream_ = nullptr;
+    uint8_t* bank_vram_[kAheadBanks] = {nullptr, nullptr};
+    size_t stride_ = 0;
+    int slots_ = 0;
+    cudaEvent_t ev_[kAheadMax] = {};
+    std::function<void(int)> unpin_;
+    std::atomic<bool> active_{false};
+    std::atomic<bool> quit_atomic_{false};
+    std::atomic<uint64_t> epoch_atomic_{0};
+    std::atomic<uint64_t> cur_gen_[kAheadBanks]{};
+    SlotState meta_[kAheadBanks][kAheadMax];
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable drain_cv_;
+    bool quit_ = false;
+    bool has_pend_ = false;
+    bool busy_ = false;
+    bool drain_req_ = false;
+    uint64_t epoch_ = 0;
+    uint64_t pend_gen_ = 0;
+    AheadJob pend_{};
+    std::thread th_;
+    std::atomic<uint64_t> submitted_{0}, issued_{0}, landed_{0}, dropped_{0}, failed_{0};
+};
 
 }  // namespace maya::ds4::pcie

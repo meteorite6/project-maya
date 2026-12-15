@@ -22,24 +22,45 @@ namespace maya::ds4::pcie {
 /// streamed (its gate / up and down after the wait); a read of one expert from the disk (not in RAM).
 struct Costs {
     double c = 0, oc = 0, p = 0, op = 0, g = 0, disk = 0;
+    double disk_alpha = 1.0;   // marginal cost per extra concurrent cold SSD read (1.0: serial; < 1.0: overlapped readers)
     bool ok() const { return c > 0 && p > 0; }
 };
+
+/// Aggregate wall time (ms) of `n_cold` concurrent SSD reads of one expert each (`disk` ms each; `alpha` in [0, 1] is
+/// the marginal cost of each additional read beyond the first: 1.0 = strictly serial, < 1.0 = overlapped readers).
+inline double cold_disk_ms(double disk, int n_cold, double alpha = 1.0) {
+    if (n_cold <= 0 || disk <= 0.0) return 0.0;
+    return disk + (double) (n_cold - 1) * disk * alpha;
+}
+
+/// CPU-lane wall time (ms) for a verify window with `cpu_eq` effective expert computes and `n_cold` SSD misses.
+/// When `split_overlap` is true (ExpertStore::begin + DS4_STORE_SPLIT), warm computes overlap with the cold reads,
+/// leaving at least the final cold expert's compute after the last read lands.
+inline double win_cpu_ms(const Costs& k, double cpu_eq, int n_cold, bool split_overlap = false) {
+    const double comp = k.c * cpu_eq;
+    const double io = cold_disk_ms(k.disk, n_cold, k.disk_alpha);
+    return k.oc + (split_overlap && n_cold > 0 ? std::fmax(comp, io + k.c) : comp + io);
+}
 
 /// The time a request takes with the picks in `mask` streamed and the rest on the CPU lane: the slower lane, then the
 /// streamed experts on the GPU.  Bit i of `cold`: pick i is not in RAM (both lanes read it from the disk first; the
 /// stream lane's copy of it overlaps the read but the last part).
 inline double split_time(const Costs& k, int n, unsigned cold, unsigned mask) {
     double tc = 0, tp = 0;
-    int s = 0;
+    int s = 0, cc = 0, sc = 0;
     for (int i = 0; i < n; ++i) {
         const bool cd = ((cold >> i) & 1u) != 0;
         if ((mask >> i) & 1u) {
-            tp += cd ? k.disk + k.p / 3.0 : k.p;
+            tp += cd ? k.p / 3.0 : k.p;
             ++s;
+            if (cd) ++sc;
         } else {
-            tc += k.c + (cd ? k.disk : 0.0);
+            tc += k.c;
+            if (cd) ++cc;
         }
     }
+    tc += cold_disk_ms(k.disk, cc, k.disk_alpha);
+    tp += cold_disk_ms(k.disk, sc, k.disk_alpha);
     if (s < n) tc += k.oc;
     if (s > 0) tp += k.op;
     return std::fmax(tc, tp) + k.g * s;

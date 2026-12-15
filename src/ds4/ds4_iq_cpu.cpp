@@ -118,7 +118,7 @@ IqCpuIsa iq_isa() {
              ((r[1] >> 31) & 1u) && ((r[1] >> 8) & 1u);   // AVX-512 F, DQ, BW, VL; BMI2
     c.pop512 = c.x512 && ((r[2] >> 14) & 1u);              // AVX-512 VPOPCNTDQ
     c.vnni512 = c.x512 && ((r[2] >> 11) & 1u);             // AVX-512 F, DQ, BW, VL, VNNI; BMI2
-    c.z512 = c.vnni512 && c.w512 && ((r[2] >> 12) & 1u);   // and VBMI, BITALG
+    c.z512 = c.vnni512 && c.w512 && c.f16c && ((r[2] >> 12) & 1u);   // and VBMI, BITALG, F16C
     cpuid(7, 1);
     c.vnni256 = c.avx2 && ((r[0] >> 4) & 1u);              // AVX-VNNI
 #endif
@@ -2026,10 +2026,10 @@ static const FastIq2Cfg& fast_iq2xxs_cfg() {
     static const FastIq2Cfg cfg = [] {
         FastIq2Cfg c;
         if (iq1v_disabled_by_env("DS4_FAST_IQ2XXS")) return c;
-        if (!isa().z512 || !isa().f16c || !kc::iq1v::z512_ok()) return c;
+        if (!isa().z512 || !isa().f16c || !kc::iq1v::iq2xxs_ok()) return c;
         auto down_fn = [](const uint8_t* w, size_t rb, int n, const void* const* ap, int nt, float* const* op,
                           int r0, int r1) { kc::iq1v::iq2xxs_down(w, rb, n, ap, nt, op, r0, r1); };
-        for (int nt : {1, 3, 6})
+        for (int nt : {1, 2, 3, 4, 5, 6})
             if (!iq1v_check_exact(GGML_TYPE_IQ2_XXS, down_fn, nt)) return c;
         if (iq1v_forced_by_env("DS4_FAST_IQ2XXS")) {
             c.ok1 = c.ok4 = c.ok6 = true;
@@ -2145,7 +2145,7 @@ static const FastIqCfg& fast_iq2s_cfg() {
     static const FastIqCfg cfg = [] {
         FastIqCfg c;
         if (iq1v_disabled_by_env("DS4_FAST_IQ2S")) return c;
-        if (!isa().z512 || !isa().f16c || !kc::iq1v::z512_ok()) return c;
+        if (!isa().z512 || !isa().f16c || !kc::iq1v::iq2s_ok()) return c;
         auto down_fn = [](const uint8_t* w, size_t rb, int n, const void* const* ap, int nt, float* const* op,
                           int r0, int r1) { kc::iq1v::iq2s_down(w, rb, n, ap, nt, op, r0, r1); };
         for (int nt : {1, 2, 3, 4, 5, 6})

@@ -256,7 +256,7 @@ IQ1V_VNNI IQ1V_NOINLINE void iq1s_rows_n(const uint8_t* w, size_t rb, int nb, co
     const __m256i c_dup = _mm256_setr_epi16(0,0, 1,1, 2,2, 3,3, 4,4, 5,5, 6,6, 7,7);
 
     int r = 0;
-    if constexpr (NT <= 3) {
+    if constexpr (NT == 1) {
         const __m512i c_s0 = _mm512_set_epi64(0x0202020202020202ll,0x0202020202020202ll,0x0202020202020202ll,0x0202020202020202ll,
                                               0x0000000000000000ll,0x0000000000000000ll,0x0000000000000000ll,0x0000000000000000ll);
         const __m512i c_s1 = _mm512_set_epi64(0x0606060606060606ll,0x0606060606060606ll,0x0606060606060606ll,0x0606060606060606ll,
@@ -354,7 +354,7 @@ IQ1V_VNNI IQ1V_NOINLINE void iq1s_rows_n(const uint8_t* w, size_t rb, int nb, co
             uint16_t dh0;
             std::memcpy(&dh0, b0, 2);
             // Keep j rolled, load shuf[j] from L1D, load yv per token, and defer sl0 past j=0..3
-            // to eliminate MSVC ZMM/YMM spills at NT = 4..6.
+            // to eliminate MSVC ZMM/YMM spills at NT = 2..6.
             const __m128i qh0_init = _mm_loadu_si128((const __m128i*) (b0 + 34));
             const __m128i ls0_init = _mm_or_si128(_mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qh0_init, 12), c_mask7), 1), c_one16);
             const __m512i ls0_b = _mm512_broadcast_i32x4(ls0_init);
@@ -400,7 +400,7 @@ void iq1s_gu_n(const uint8_t* gate, const uint8_t* up, size_t rb, int nb, const 
         const int nr = std::min(kGuTile, r1 - rb0);
         const uint8_t* gptr = gate + (size_t) rb0 * rb;
         const uint8_t* uptr = up + (size_t) rb0 * rb;
-        if constexpr (NT <= 3) {
+        if constexpr (NT == 1) {
             if (fa) iq1s_fused_gu_tile<NT, true>(gptr, uptr, rb, nb, y, gp, up_p, nr, ff_fma);
             else    iq1s_fused_gu_tile<NT, false>(gptr, uptr, rb, nb, y, gp, up_p, nr, ff_fma);
         } else {
@@ -671,19 +671,21 @@ void iq1m_down_n(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y
 }
 
 // ============================================================================
-// IQ2_XXS: AVX-512 VBMI+BITALG+VNNI bit-exact fused gate/up and down
+// IQ2_XXS / IQ2_XS / IQ2_S: shared 2-bit packed {8, 25, 43} grid tables & vpermi2w lookup
 // ============================================================================
 
 struct Iq2Tabs {
     alignas(64) uint8_t bit[64];
     alignas(64) uint8_t sc[4][64];
     alignas(64) uint8_t fld[64];
+    alignas(64) uint8_t gidx[64];
     alignas(64) uint64_t perm[4][8];
-    constexpr Iq2Tabs() : bit(), sc(), fld(), perm() {
+    constexpr Iq2Tabs() : bit(), sc(), fld(), gidx(), perm() {
         for (int b = 0; b < 64; ++b) {
             bit[b] = (uint8_t) (8 * ((b / 8) % 4) + b % 8);
             fld[b] = (uint8_t) ((b % 8) < 4 ? 32 + 7 * (b % 8) : 0);
         }
+        for (int w = 0; w < 32; ++w) gidx[2 * w] = (uint8_t) (8 * (w / 4) + (w % 4));
         for (int p = 0; p < 4; ++p) {
             for (int b = 0; b < 64; ++b) sc[p][b] = (uint8_t) (8 * (2 * p + b / 32) + (b & 1));
             for (int k = 0; k < 4; ++k) perm[p][k] = (uint64_t) (2 * p);
@@ -693,21 +695,122 @@ struct Iq2Tabs {
 };
 static constexpr Iq2Tabs kIq2Tabs{};
 
-IQ1V_Z512 IQ1V_FI __m256i tab4_z512(const uint64_t* t, size_t a, size_t b, size_t c, size_t d) {
-    const __m256i va = _mm256_castpd_si256(_mm256_broadcast_sd((const double*) (t + a)));
-    const __m256i vb = _mm256_castpd_si256(_mm256_broadcast_sd((const double*) (t + b)));
-    const __m256i vc = _mm256_castpd_si256(_mm256_broadcast_sd((const double*) (t + c)));
-    const __m256i vd = _mm256_castpd_si256(_mm256_broadcast_sd((const double*) (t + d)));
-    return _mm256_blend_epi32(_mm256_blend_epi32(va, vb, 0x0C), _mm256_blend_epi32(vc, vd, 0xC0), 0xF0);
+struct Iq2sTabs {
+    alignas(64) uint16_t swi[4][32];
+    alignas(64) uint16_t expand[4][32];
+    alignas(64) uint64_t sperm[4][8];
+    alignas(64) uint8_t sbit[64];
+    alignas(64) uint8_t msctl[64];
+    alignas(64) uint8_t qhb[64];
+    alignas(64) int8_t oddnib[32];
+    alignas(64) uint16_t qhs[32];
+    alignas(64) uint16_t b6[32];
+    alignas(64) uint16_t b7[32];
+    alignas(64) uint16_t b8[32];
+    alignas(64) uint16_t b9[32];
+    constexpr Iq2sTabs() : swi(), expand(), sperm(), sbit(), msctl(), qhb(), oddnib(), qhs(), b6(), b7(), b8(), b9() {
+        for (int p = 0; p < 4; ++p) {
+            for (int w = 0; w < 32; ++w)
+                swi[p][w] = (uint16_t) (2 * (2 * p + w / 16) + ((w % 16) >= 8 ? 1 : 0));
+            for (int m = 0; m < 8; ++m) expand[p][4 * m] = (uint16_t) (8 * p + m);
+            for (int k = 0; k < 8; ++k) sperm[p][k] = (uint64_t) p;
+        }
+        for (int b = 0; b < 64; ++b) {
+            sbit[b] = (uint8_t) b;
+            msctl[b] = (uint8_t) (2 * (b & 7));
+            qhb[b] = (uint8_t) (b / 8);
+        }
+        for (int i = 0; i < 16; ++i) {
+            const int par = ((i >> 0) ^ (i >> 1) ^ (i >> 2) ^ (i >> 3)) & 1;
+            oddnib[i] = oddnib[16 + i] = par ? (int8_t) -128 : (int8_t) 0;
+        }
+        for (int w = 0; w < 32; ++w) {
+            qhs[w] = (uint16_t) (8 - 2 * (w % 4));
+            b6[w] = 0x0040u;
+            b7[w] = 0x0080u;
+            b8[w] = 0x0100u;
+            b9[w] = 0x0200u;
+        }
+    }
+};
+static constexpr Iq2sTabs kIq2sTabs{};
+
+// Every byte of iq2xxs_grid[256], iq2xs_grid[512], and iq2s_grid[1024] is in {8, 25, 43} -> pack each 8-byte entry
+// as eight 2-bit codes in a uint16_t (512 B / 1 KB / 2 KB, L1D-resident), scalar-validated at runtime on first use.
+template <int N>
+struct Iq2GridCodes {
+    alignas(64) uint16_t c[N];
+    bool ok = true;
+    explicit Iq2GridCodes(const uint64_t* grid) : c() {
+        for (int i = 0; i < N; ++i) {
+            uint16_t v = 0;
+            for (int k = 0; k < 8; ++k) {
+                const unsigned b = (unsigned) ((grid[i] >> (8 * k)) & 255u);
+                unsigned code = 0u;
+                if (b == 8u) code = 0u;
+                else if (b == 25u) code = 1u;
+                else if (b == 43u) code = 2u;
+                else ok = false;
+                v = (uint16_t) (v | (code << (2 * k)));
+            }
+            c[i] = v;
+        }
+    }
+};
+const Iq2GridCodes<256>& iq2xxs_codes() {
+    static const Iq2GridCodes<256> tab(iq2xxs_grid);
+    return tab;
+}
+const Iq2GridCodes<512>& iq2xs_codes() {
+    static const Iq2GridCodes<512> tab(iq2xs_grid);
+    return tab;
+}
+const Iq2GridCodes<1024>& iq2s_codes() {
+    static const Iq2GridCodes<1024> tab(iq2s_grid);
+    return tab;
+}
+
+// In-register L1D table lookups using vpermi2w (bits 0..5 select 1 of 64 words; bits 6..9 select via vptestmw/vpblendmw).
+IQ1V_Z512 IQ1V_FI __m512i iq2_lookup256(const uint16_t* ctab, __m512i ix, __mmask32 m6, __mmask32 m7) {
+    const __m512i p0 = _mm512_permutex2var_epi16(_mm512_load_si512(ctab + 0), ix, _mm512_load_si512(ctab + 32));
+    const __m512i p1 = _mm512_permutex2var_epi16(_mm512_load_si512(ctab + 64), ix, _mm512_load_si512(ctab + 96));
+    const __m512i q0 = _mm512_mask_blend_epi16(m6, p0, p1);
+    const __m512i p2 = _mm512_permutex2var_epi16(_mm512_load_si512(ctab + 128), ix, _mm512_load_si512(ctab + 160));
+    const __m512i p3 = _mm512_permutex2var_epi16(_mm512_load_si512(ctab + 192), ix, _mm512_load_si512(ctab + 224));
+    const __m512i q1 = _mm512_mask_blend_epi16(m6, p2, p3);
+    return _mm512_mask_blend_epi16(m7, q0, q1);
+}
+IQ1V_Z512 IQ1V_FI __m512i iq2xxs_lookup(const uint16_t* ctab, __m512i ix) {
+    const __mmask32 m6 = _mm512_test_epi16_mask(ix, _mm512_load_si512(kIq2sTabs.b6));
+    const __mmask32 m7 = _mm512_test_epi16_mask(ix, _mm512_load_si512(kIq2sTabs.b7));
+    return iq2_lookup256(ctab, ix, m6, m7);
+}
+IQ1V_Z512 IQ1V_FI __m512i iq2_lookup512(const uint16_t* ctab, __m512i ix, __mmask32 m6, __mmask32 m7, __mmask32 m8) {
+    const __m512i r0 = iq2_lookup256(ctab, ix, m6, m7);
+    const __m512i r1 = iq2_lookup256(ctab + 256, ix, m6, m7);
+    return _mm512_mask_blend_epi16(m8, r0, r1);
+}
+IQ1V_Z512 IQ1V_FI __m512i iq2xs_lookup(const uint16_t* ctab, __m512i qs) {
+    const __mmask32 m6 = _mm512_test_epi16_mask(qs, _mm512_load_si512(kIq2sTabs.b6));
+    const __mmask32 m7 = _mm512_test_epi16_mask(qs, _mm512_load_si512(kIq2sTabs.b7));
+    const __mmask32 m8 = _mm512_test_epi16_mask(qs, _mm512_load_si512(kIq2sTabs.b8));
+    return iq2_lookup512(ctab, qs, m6, m7, m8);
+}
+IQ1V_Z512 IQ1V_FI __m512i iq2s_lookup(const uint16_t* ctab, __m512i ix) {
+    const __mmask32 m6 = _mm512_test_epi16_mask(ix, _mm512_load_si512(kIq2sTabs.b6));
+    const __mmask32 m7 = _mm512_test_epi16_mask(ix, _mm512_load_si512(kIq2sTabs.b7));
+    const __mmask32 m8 = _mm512_test_epi16_mask(ix, _mm512_load_si512(kIq2sTabs.b8));
+    const __mmask32 m9 = _mm512_test_epi16_mask(ix, _mm512_load_si512(kIq2sTabs.b9));
+    const __m512i lo = iq2_lookup512(ctab, ix, m6, m7, m8);
+    const __m512i hi = iq2_lookup512(ctab + 512, ix, m6, m7, m8);
+    return _mm512_mask_blend_epi16(m9, lo, hi);
 }
 
 template <int NT>
-IQ1V_Z512 IQ1V_FI void iq2xxs_pair(const uint8_t* qs, int p, __m512i S, __m512i SC, __m512i ctlb, __m512i zero,
-                                   const block_q8_K* const* y, int i, __m512i* acc) {
-    const uint8_t* q = qs + 16 * p;
-    const __m256i lo = tab4_z512(iq2xxs_grid, q[0], q[1], q[2], q[3]);
-    const __m256i hi = tab4_z512(iq2xxs_grid, q[8], q[9], q[10], q[11]);
-    const __m512i g = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+IQ1V_Z512 IQ1V_FI void iq2xxs_pair(__m512i C, int p, __m512i S, __m512i SC, __m512i msctl, __m512i three, __m512i lut,
+                                   __m512i ctlb, __m512i zero, const block_q8_K* const* y, int i, __m512i* acc) {
+    const __m512i cp = _mm512_permutexvar_epi16(_mm512_load_si512(kIq2sTabs.expand[p]), C);
+    const __m512i g = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_multishift_epi64_epi8(msctl, cp), three));
     const __m512i Sp = _mm512_permutexvar_epi64(_mm512_load_si512(kIq2Tabs.perm[p]), S);
     const __mmask64 neg = _mm512_bitshuffle_epi64_mask(Sp, ctlb);
     const __m512i cv = _mm512_maskz_permutexvar_epi8(0x5555555555555555ull, _mm512_load_si512(kIq2Tabs.sc[p]), SC);
@@ -718,21 +821,22 @@ IQ1V_Z512 IQ1V_FI void iq2xxs_pair(const uint8_t* qs, int p, __m512i S, __m512i 
     }
 }
 
-IQ1V_Z512 IQ1V_FI void iq2xxs_prep(const uint8_t* qs, __m512i fld, __m512i ks0, __m512i ks1, __m512i one,
+IQ1V_Z512 IQ1V_FI void iq2xxs_prep(const uint8_t* qs, const uint16_t* ctab, __m512i ks0, __m512i ks1, __m512i& C,
                                    __m512i& S, __m512i& SC) {
     const __m512i R = _mm512_loadu_si512(qs);
-    S = _mm512_permutex2var_epi8(ks0, _mm512_multishift_epi64_epi8(fld, R), ks1);
-    SC = _mm512_or_si512(_mm512_srli_epi64(R, 59), one);
+    const __m512i ix = _mm512_maskz_permutexvar_epi8(0x5555555555555555ull, _mm512_load_si512(kIq2Tabs.gidx), R);
+    C = iq2xxs_lookup(ctab, ix);
+    S = _mm512_permutex2var_epi8(ks0, _mm512_multishift_epi64_epi8(_mm512_load_si512(kIq2Tabs.fld), R), ks1);
+    SC = _mm512_or_si512(_mm512_srli_epi64(R, 59), _mm512_set1_epi64(1));
 }
 
 template <int NT>
 IQ1V_Z512 IQ1V_NOINLINE void iq2xxs_rows_strided(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y,
-                                                 float* const* out, int nr) {
-    const __m512i fld = _mm512_load_si512(kIq2Tabs.fld);
-    const __m512i ctlb = _mm512_load_si512(kIq2Tabs.bit);
+                                                 float* const* out, int nr, const uint16_t* ctab) {
+    const __m512i msctl = _mm512_load_si512(kIq2sTabs.msctl), ctlb = _mm512_load_si512(kIq2Tabs.bit);
+    const __m512i three = _mm512_set1_epi8(3), lut = _mm512_set1_epi32(0x002b1908), zero = _mm512_setzero_si512();
     const __m512i ks0 = _mm512_loadu_si512(ksigns_iq2xs);
     const __m512i ks1 = _mm512_loadu_si512(ksigns_iq2xs + 64);
-    const __m512i one = _mm512_set1_epi64(1), zero = _mm512_setzero_si512();
     constexpr size_t BB = sizeof(block_iq2_xxs);
     for (int rr = 0; rr < nr; ++rr) {
         const uint8_t* row = w + (size_t) rr * rb;
@@ -740,13 +844,13 @@ IQ1V_Z512 IQ1V_NOINLINE void iq2xxs_rows_strided(const uint8_t* w, size_t rb, in
         for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
         for (int bi = 0; bi < nb; ++bi) {
             const uint8_t* b = row + (size_t) bi * BB;
-            __m512i S, SC;
-            iq2xxs_prep(b + 2, fld, ks0, ks1, one, S, SC);
+            __m512i C, S, SC;
+            iq2xxs_prep(b + 2, ctab, ks0, ks1, C, S, SC);
             uint16_t dh;
             std::memcpy(&dh, b, 2);
             __m512i a[NT];
             for (int t = 0; t < NT; ++t) a[t] = _mm512_setzero_si512();
-            for (int p = 0; p < 4; ++p) iq2xxs_pair<NT>(b + 2, p, S, SC, ctlb, zero, y, bi, a);
+            for (int p = 0; p < 4; ++p) iq2xxs_pair<NT>(C, p, S, SC, msctl, three, lut, ctlb, zero, y, bi, a);
             const float dx = h2f(dh);
             for (int t = 0; t < NT; ++t) {
                 const __m256i s = _mm256_add_epi32(_mm512_castsi512_si256(a[t]), _mm512_extracti64x4_epi64(a[t], 1));
@@ -765,40 +869,38 @@ IQ1V_Z512 IQ1V_NOINLINE void iq2xxs_rows_strided(const uint8_t* w, size_t rb, in
 
 template <int NT>
 IQ1V_Z512 IQ1V_NOINLINE void iq2xxs_rows_n(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y,
-                                           float* const* out, int nr) {
+                                           float* const* out, int nr, const uint16_t* ctab) {
     const long long nbt = (long long) nr * nb;
     if (nbt <= 0) return;
     constexpr size_t BB = sizeof(block_iq2_xxs);
     if (rb != (size_t) nb * BB) {
-        iq2xxs_rows_strided<NT>(w, rb, nb, y, out, nr);
+        iq2xxs_rows_strided<NT>(w, rb, nb, y, out, nr, ctab);
         return;
     }
-    const __m512i fld = _mm512_load_si512(kIq2Tabs.fld);
-    const __m512i ctlb = _mm512_load_si512(kIq2Tabs.bit);
+    const __m512i msctl = _mm512_load_si512(kIq2sTabs.msctl), ctlb = _mm512_load_si512(kIq2Tabs.bit);
+    const __m512i three = _mm512_set1_epi8(3), lut = _mm512_set1_epi32(0x002b1908), zero = _mm512_setzero_si512();
     const __m512i ks0 = _mm512_loadu_si512(ksigns_iq2xs);
     const __m512i ks1 = _mm512_loadu_si512(ksigns_iq2xs + 64);
-    const __m512i one = _mm512_set1_epi64(1), zero = _mm512_setzero_si512();
     const uint8_t* blk = w;
     __m256 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     int i = 0, r = 0;
     if constexpr (NT <= 4) {
-        // Software-pipeline sign/scale prep 1 block ahead across the contiguous row stream
-        // (fits cleanly within 32 ZMMs with 0 ZMM/YMM stack spills on GCC/Clang).
-        __m512i nS, nSC;
-        iq2xxs_prep(blk + 2, fld, ks0, ks1, one, nS, nSC);
+        // Software-pipeline code/sign/scale prep 1 block ahead across the contiguous row stream.
+        __m512i nC, nS, nSC;
+        iq2xxs_prep(blk + 2, ctab, ks0, ks1, nC, nS, nSC);
         for (long long b = 0; b < nbt; ++b, blk += BB) {
             _mm_prefetch((const char*) blk + 2048, _MM_HINT_T0);
             _mm_prefetch((const char*) blk + 2048 + 64, _MM_HINT_T0);
-            const __m512i S = nS, SC = nSC;
+            const __m512i C = nC, S = nS, SC = nSC;
             const uint8_t* qs = blk + 2;
-            iq2xxs_prep(b + 1 < nbt ? qs + BB : qs, fld, ks0, ks1, one, nS, nSC);
+            iq2xxs_prep(b + 1 < nbt ? qs + BB : qs, ctab, ks0, ks1, nC, nS, nSC);
             uint16_t dh;
             std::memcpy(&dh, blk, 2);
             __m512i a[NT];
             for (int t = 0; t < NT; ++t) a[t] = _mm512_setzero_si512();
-            // Keep p rolled so perm[p] / sc[p] stay indexed from L1D instead of hoisting 8 ZMMs and spilling on MSVC.
-            for (int p = 0; p < 4; ++p) iq2xxs_pair<NT>(qs, p, S, SC, ctlb, zero, y, i, a);
+            // Keep p rolled so expand[p] / perm[p] / sc[p] stay indexed from L1D instead of spilling on MSVC.
+            for (int p = 0; p < 4; ++p) iq2xxs_pair<NT>(C, p, S, SC, msctl, three, lut, ctlb, zero, y, i, a);
             const float dx = h2f(dh);
             for (int t = 0; t < NT; ++t) {
                 const __m256i s = _mm256_add_epi32(_mm512_castsi512_si256(a[t]), _mm512_extracti64x4_epi64(a[t], 1));
@@ -818,18 +920,17 @@ IQ1V_Z512 IQ1V_NOINLINE void iq2xxs_rows_n(const uint8_t* w, size_t rb, int nb, 
             }
         }
     } else {
-        // NT = 5, 6: keep S/SC non-pipelined to save 2 ZMMs and avoid ZMM stack spills.
+        // NT = 5, 6: keep C/S/SC non-pipelined to save 3 ZMMs and avoid ZMM stack spills.
         for (long long b = 0; b < nbt; ++b, blk += BB) {
             _mm_prefetch((const char*) blk + 2048, _MM_HINT_T0);
             _mm_prefetch((const char*) blk + 2048 + 64, _MM_HINT_T0);
-            const uint8_t* qs = blk + 2;
-            __m512i S, SC;
-            iq2xxs_prep(qs, fld, ks0, ks1, one, S, SC);
+            __m512i C, S, SC;
+            iq2xxs_prep(blk + 2, ctab, ks0, ks1, C, S, SC);
             uint16_t dh;
             std::memcpy(&dh, blk, 2);
             __m512i a[NT];
             for (int t = 0; t < NT; ++t) a[t] = _mm512_setzero_si512();
-            for (int p = 0; p < 4; ++p) iq2xxs_pair<NT>(qs, p, S, SC, ctlb, zero, y, i, a);
+            for (int p = 0; p < 4; ++p) iq2xxs_pair<NT>(C, p, S, SC, msctl, three, lut, ctlb, zero, y, i, a);
             const float dx = h2f(dh);
             for (int t = 0; t < NT; ++t) {
                 const __m256i s = _mm256_add_epi32(_mm512_castsi512_si256(a[t]), _mm512_extracti64x4_epi64(a[t], 1));
@@ -853,7 +954,7 @@ IQ1V_Z512 IQ1V_NOINLINE void iq2xxs_rows_n(const uint8_t* w, size_t rb, int nb, 
 
 template <int NT>
 void iq2xxs_gu_n(const uint8_t* gate, const uint8_t* up, size_t rb, int nb, const block_q8_K* const* y,
-                 float* const* ff, int r0, int r1, float limit) {
+                 float* const* ff, int r0, int r1, float limit, const uint16_t* ctab) {
     float gbuf[NT][kGuTile], ubuf[NT][kGuTile];
     float* gp[NT];
     float* up_p[NT];
@@ -865,18 +966,18 @@ void iq2xxs_gu_n(const uint8_t* gate, const uint8_t* up, size_t rb, int nb, cons
         const int nr = std::min(kGuTile, r1 - rb0);
         const uint8_t* gptr = gate + (size_t) rb0 * rb;
         const uint8_t* uptr = up + (size_t) rb0 * rb;
-        iq2xxs_rows_n<NT>(gptr, rb, nb, y, gp, nr);
-        iq2xxs_rows_n<NT>(uptr, rb, nb, y, up_p, nr);
+        iq2xxs_rows_n<NT>(gptr, rb, nb, y, gp, nr, ctab);
+        iq2xxs_rows_n<NT>(uptr, rb, nb, y, up_p, nr, ctab);
         swiglu_epilogue<NT>(gbuf, ubuf, ff, rb0, nr, limit);
     }
 }
 
 template <int NT>
 void iq2xxs_down_n(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
-                   int r1) {
+                   int r1, const uint16_t* ctab) {
     float* o[NT];
     for (int t = 0; t < NT; ++t) o[t] = out[t] + r0;
-    iq2xxs_rows_n<NT>(w + (size_t) r0 * rb, rb, nb, y, o, r1 - r0);
+    iq2xxs_rows_n<NT>(w + (size_t) r0 * rb, rb, nb, y, o, r1 - r0, ctab);
 }
 
 // ============================================================================
@@ -885,95 +986,12 @@ void iq2xxs_down_n(const uint8_t* w, size_t rb, int nb, const block_q8_K* const*
 
 static_assert(sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82, "ggml IQ2_XS / IQ2_S block sizes");
 
-struct Iq2sTabs {
-    alignas(64) uint16_t swi[4][32];
-    alignas(64) uint16_t expand[4][32];
-    alignas(64) uint64_t sperm[4][8];
-    alignas(64) uint8_t sbit[64];
-    alignas(64) uint8_t msctl[64];
-    alignas(64) int8_t oddnib[32];
-    alignas(64) uint16_t b6[32];
-    alignas(64) uint16_t b7[32];
-    alignas(64) uint16_t b8[32];
-    constexpr Iq2sTabs() : swi(), expand(), sperm(), sbit(), msctl(), oddnib(), b6(), b7(), b8() {
-        for (int p = 0; p < 4; ++p) {
-            for (int w = 0; w < 32; ++w)
-                swi[p][w] = (uint16_t) (2 * (2 * p + w / 16) + ((w % 16) >= 8 ? 1 : 0));
-            for (int m = 0; m < 8; ++m) expand[p][4 * m] = (uint16_t) (8 * p + m);
-            for (int k = 0; k < 8; ++k) sperm[p][k] = (uint64_t) p;
-        }
-        for (int b = 0; b < 64; ++b) {
-            sbit[b] = (uint8_t) b;
-            msctl[b] = (uint8_t) (2 * (b & 7));
-        }
-        for (int i = 0; i < 16; ++i) {
-            const int par = ((i >> 0) ^ (i >> 1) ^ (i >> 2) ^ (i >> 3)) & 1;
-            oddnib[i] = oddnib[16 + i] = par ? (int8_t) -128 : (int8_t) 0;
-        }
-        for (int w = 0; w < 32; ++w) {
-            b6[w] = 0x0040u;
-            b7[w] = 0x0080u;
-            b8[w] = 0x0100u;
-        }
-    }
-};
-static constexpr Iq2sTabs kIq2sTabs{};
-
-// Every byte of iq2xs_grid[0..511] is in {8, 25, 43} -> pack each 8-byte entry as eight 2-bit codes in a uint16_t
-// (1 KB total = 16 ZMMs), validated at runtime on first use via iq2xs_ok().
-struct Iq2xsCodes {
-    alignas(64) uint16_t c[512];
-    bool ok = true;
-    Iq2xsCodes() {
-        for (int i = 0; i < 512; ++i) {
-            uint16_t v = 0;
-            for (int k = 0; k < 8; ++k) {
-                const unsigned b = (unsigned) ((iq2xs_grid[i] >> (8 * k)) & 255u);
-                unsigned code = 0u;
-                if (b == 8u) code = 0u;
-                else if (b == 25u) code = 1u;
-                else if (b == 43u) code = 2u;
-                else ok = false;
-                v = (uint16_t) (v | (code << (2 * k)));
-            }
-            c[i] = v;
-        }
-    }
-};
-const Iq2xsCodes& iq2xs_codes() {
-    static const Iq2xsCodes tab;
-    return tab;
-}
-
 IQ1V_Z512 IQ1V_FI __m256i iq2_prep_scales(const uint8_t* sc8) {
     const __m128i s8 = _mm_loadl_epi64((const __m128i*) sc8);
     const __m128i k0f = _mm_set1_epi8(0x0F);
     __m128i lh = _mm_unpacklo_epi8(_mm_and_si128(s8, k0f), _mm_and_si128(_mm_srli_epi16(s8, 4), k0f));
     lh = _mm_or_si128(_mm_add_epi8(lh, lh), _mm_set1_epi8(1));
     return _mm256_cvtepu8_epi16(lh);   // word 2*c: lo 2*s+1, word 2*c+1: hi 2*s+1
-}
-
-// Look up all 32 9-bit indices of a block_iq2_xs from the 1 KB L1D-resident uint16_t[512] code table
-// (8 vpermi2w + 3 vptestmw + 7 vpblendmw; bits 9..15 of qs are ignored by vpermi2w).
-IQ1V_Z512 IQ1V_FI __m512i iq2xs_lookup(const uint16_t* ctab, __m512i qs) {
-    const __mmask32 m6 = _mm512_test_epi16_mask(qs, _mm512_load_si512(kIq2sTabs.b6));
-    const __mmask32 m7 = _mm512_test_epi16_mask(qs, _mm512_load_si512(kIq2sTabs.b7));
-    const __mmask32 m8 = _mm512_test_epi16_mask(qs, _mm512_load_si512(kIq2sTabs.b8));
-    const __m512i p0 = _mm512_permutex2var_epi16(_mm512_load_si512(ctab + 0), qs, _mm512_load_si512(ctab + 32));
-    const __m512i p1 = _mm512_permutex2var_epi16(_mm512_load_si512(ctab + 64), qs, _mm512_load_si512(ctab + 96));
-    const __m512i q0 = _mm512_mask_blend_epi16(m6, p0, p1);
-    const __m512i p2 = _mm512_permutex2var_epi16(_mm512_load_si512(ctab + 128), qs, _mm512_load_si512(ctab + 160));
-    const __m512i p3 = _mm512_permutex2var_epi16(_mm512_load_si512(ctab + 192), qs, _mm512_load_si512(ctab + 224));
-    const __m512i q1 = _mm512_mask_blend_epi16(m6, p2, p3);
-    const __m512i r0 = _mm512_mask_blend_epi16(m7, q0, q1);
-    const __m512i p4 = _mm512_permutex2var_epi16(_mm512_load_si512(ctab + 256), qs, _mm512_load_si512(ctab + 288));
-    const __m512i p5 = _mm512_permutex2var_epi16(_mm512_load_si512(ctab + 320), qs, _mm512_load_si512(ctab + 352));
-    const __m512i q2 = _mm512_mask_blend_epi16(m6, p4, p5);
-    const __m512i p6 = _mm512_permutex2var_epi16(_mm512_load_si512(ctab + 384), qs, _mm512_load_si512(ctab + 416));
-    const __m512i p7 = _mm512_permutex2var_epi16(_mm512_load_si512(ctab + 448), qs, _mm512_load_si512(ctab + 480));
-    const __m512i q3 = _mm512_mask_blend_epi16(m6, p6, p7);
-    const __m512i r1 = _mm512_mask_blend_epi16(m7, q2, q3);
-    return _mm512_mask_blend_epi16(m8, r0, r1);
 }
 
 IQ1V_Z512 IQ1V_FI void iq2xs_prep(const uint8_t* blk, const uint16_t* ctab, __m512i& C, __m256i& S, __m256i& Z) {
@@ -1116,32 +1134,30 @@ void iq2xs_down_n(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* 
     iq2xs_rows_n<NT>(w + (size_t) r0 * rb, rb, nb, y, o, r1 - r0, ctab);
 }
 
-// IQ2_S: unpack the 8 10-bit indices per chunk pair directly in GPRs (eliminating iq2v::rowszs's 64 B stack
-// round-trip / atomic_signal_fence / __security_cookie), kmovq sign masks straight from blk+34, F16C h2f, vpdpwssd.
+// IQ2_S: build all 32 10-bit indices in AVX-512, look up 2 KB uint16_t[1024] code table via 16 vpermi2w,
+// kmovq sign masks straight from blk+34, F16C h2f, vpdpwssd.
+IQ1V_Z512 IQ1V_FI void iq2s_prep(const uint8_t* blk, const uint16_t* ctab, __m512i& C, __m256i& Z) {
+    const __m512i ql = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*) (blk + 2)));
+    const __m512i qh8 = _mm512_castsi128_si512(_mm_loadl_epi64((const __m128i*) (blk + 66)));
+    const __m512i qh_rep =
+        _mm512_maskz_permutexvar_epi8(0x5555555555555555ull, _mm512_load_si512(kIq2sTabs.qhb), qh8);
+    const __m512i qh_sh = _mm512_sllv_epi16(qh_rep, _mm512_load_si512(kIq2sTabs.qhs));
+    const __m512i ix = _mm512_or_si512(ql, _mm512_and_si512(qh_sh, _mm512_set1_epi16(0x0300)));
+    C = iq2s_lookup(ctab, ix);
+    Z = iq2_prep_scales(blk + 74);
+}
+
 template <int NT>
-IQ1V_Z512 IQ1V_FI void iq2s_accum_block(const uint8_t* blk, __m256i Z, __m512i zero, const block_q8_K* const* y, int bi,
-                                        __m256* accf) {
+IQ1V_Z512 IQ1V_FI void iq2s_accum_block(const uint8_t* blk, __m512i C, __m256i Z, __m512i msctl, __m512i three,
+                                        __m512i lut, __m512i zero, const block_q8_K* const* y, int bi, __m256* accf) {
     uint16_t dh;
     std::memcpy(&dh, blk, 2);
     __m512i a[NT];
     for (int t = 0; t < NT; ++t) a[t] = _mm512_setzero_si512();
     const __m512i Z512 = _mm512_castsi256_si512(Z);
     for (int p = 0; p < 4; ++p) {
-        uint32_t q0, q1;
-        std::memcpy(&q0, blk + 2 + 8 * p, 4);
-        std::memcpy(&q1, blk + 6 + 8 * p, 4);
-        const uint32_t h0 = blk[66 + 2 * p], h1 = blk[67 + 2 * p];
-        const __m256i lo = tab4_z512(iq2s_grid,
-                                     (q0 & 255u) | ((h0 << 8) & 0x300u),
-                                     ((q0 >> 8) & 255u) | ((h0 << 6) & 0x300u),
-                                     ((q0 >> 16) & 255u) | ((h0 << 4) & 0x300u),
-                                     (q0 >> 24) | ((h0 << 2) & 0x300u));
-        const __m256i hi = tab4_z512(iq2s_grid,
-                                     (q1 & 255u) | ((h1 << 8) & 0x300u),
-                                     ((q1 >> 8) & 255u) | ((h1 << 6) & 0x300u),
-                                     ((q1 >> 16) & 255u) | ((h1 << 4) & 0x300u),
-                                     (q1 >> 24) | ((h1 << 2) & 0x300u));
-        const __m512i g = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+        const __m512i cp = _mm512_permutexvar_epi16(_mm512_load_si512(kIq2sTabs.expand[p]), C);
+        const __m512i g = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_multishift_epi64_epi8(msctl, cp), three));
         uint64_t sb;
         std::memcpy(&sb, blk + 34 + 8 * p, 8);
         const __mmask64 neg = _cvtu64_mask64(sb);
@@ -1161,8 +1177,9 @@ IQ1V_Z512 IQ1V_FI void iq2s_accum_block(const uint8_t* blk, __m256i Z, __m512i z
 
 template <int NT>
 IQ1V_Z512 IQ1V_NOINLINE void iq2s_rows_strided(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y,
-                                               float* const* out, int nr) {
-    const __m512i zero = _mm512_setzero_si512();
+                                               float* const* out, int nr, const uint16_t* ctab) {
+    const __m512i msctl = _mm512_load_si512(kIq2sTabs.msctl);
+    const __m512i three = _mm512_set1_epi8(3), lut = _mm512_set1_epi32(0x002b1908), zero = _mm512_setzero_si512();
     constexpr size_t BB = sizeof(block_iq2_s);
     for (int rr = 0; rr < nr; ++rr) {
         const uint8_t* row = w + (size_t) rr * rb;
@@ -1170,7 +1187,10 @@ IQ1V_Z512 IQ1V_NOINLINE void iq2s_rows_strided(const uint8_t* w, size_t rb, int 
         for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
         for (int bi = 0; bi < nb; ++bi) {
             const uint8_t* b = row + (size_t) bi * BB;
-            iq2s_accum_block<NT>(b, iq2_prep_scales(b + 74), zero, y, bi, accf);
+            __m512i C;
+            __m256i Z;
+            iq2s_prep(b, ctab, C, Z);
+            iq2s_accum_block<NT>(b, C, Z, msctl, three, lut, zero, y, bi, accf);
         }
         for (int t = 0; t < NT; ++t) out[t][rr] = 0.125f * hsum_ggml(accf[t]);
     }
@@ -1178,40 +1198,63 @@ IQ1V_Z512 IQ1V_NOINLINE void iq2s_rows_strided(const uint8_t* w, size_t rb, int 
 
 template <int NT>
 IQ1V_Z512 IQ1V_NOINLINE void iq2s_rows_n(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y,
-                                         float* const* out, int nr) {
+                                         float* const* out, int nr, const uint16_t* ctab) {
     const long long nbt = (long long) nr * nb;
     if (nbt <= 0) return;
     constexpr size_t BB = sizeof(block_iq2_s);
     if (rb != (size_t) nb * BB) {
-        iq2s_rows_strided<NT>(w, rb, nb, y, out, nr);
+        iq2s_rows_strided<NT>(w, rb, nb, y, out, nr, ctab);
         return;
     }
-    const __m512i zero = _mm512_setzero_si512();
+    const __m512i msctl = _mm512_load_si512(kIq2sTabs.msctl);
+    const __m512i three = _mm512_set1_epi8(3), lut = _mm512_set1_epi32(0x002b1908), zero = _mm512_setzero_si512();
     const uint8_t* blk = w;
     __m256 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     int i = 0, r = 0;
-    __m256i nZ = iq2_prep_scales(blk + 74);
-    for (long long b = 0; b < nbt; ++b, blk += BB) {
-        _mm_prefetch((const char*) blk + 2048, _MM_HINT_T0);
-        _mm_prefetch((const char*) blk + 2048 + 64, _MM_HINT_T0);
-        const __m256i Z = nZ;
-        nZ = iq2_prep_scales((b + 1 < nbt ? blk + BB : blk) + 74);
-        iq2s_accum_block<NT>(blk, Z, zero, y, i, accf);
-        if (++i == nb) {
-            for (int t = 0; t < NT; ++t) {
-                out[t][r] = 0.125f * hsum_ggml(accf[t]);
-                accf[t] = _mm256_setzero_ps();
+    if constexpr (NT <= 4) {
+        __m512i nC;
+        __m256i nZ;
+        iq2s_prep(blk, ctab, nC, nZ);
+        for (long long b = 0; b < nbt; ++b, blk += BB) {
+            _mm_prefetch((const char*) blk + 2048, _MM_HINT_T0);
+            _mm_prefetch((const char*) blk + 2048 + 64, _MM_HINT_T0);
+            const __m512i C = nC;
+            const __m256i Z = nZ;
+            iq2s_prep(b + 1 < nbt ? blk + BB : blk, ctab, nC, nZ);
+            iq2s_accum_block<NT>(blk, C, Z, msctl, three, lut, zero, y, i, accf);
+            if (++i == nb) {
+                for (int t = 0; t < NT; ++t) {
+                    out[t][r] = 0.125f * hsum_ggml(accf[t]);
+                    accf[t] = _mm256_setzero_ps();
+                }
+                i = 0;
+                ++r;
             }
-            i = 0;
-            ++r;
+        }
+    } else {
+        for (long long b = 0; b < nbt; ++b, blk += BB) {
+            _mm_prefetch((const char*) blk + 2048, _MM_HINT_T0);
+            _mm_prefetch((const char*) blk + 2048 + 64, _MM_HINT_T0);
+            __m512i C;
+            __m256i Z;
+            iq2s_prep(blk, ctab, C, Z);
+            iq2s_accum_block<NT>(blk, C, Z, msctl, three, lut, zero, y, i, accf);
+            if (++i == nb) {
+                for (int t = 0; t < NT; ++t) {
+                    out[t][r] = 0.125f * hsum_ggml(accf[t]);
+                    accf[t] = _mm256_setzero_ps();
+                }
+                i = 0;
+                ++r;
+            }
         }
     }
 }
 
 template <int NT>
 void iq2s_gu_n(const uint8_t* gate, const uint8_t* up, size_t rb, int nb, const block_q8_K* const* y,
-               float* const* ff, int r0, int r1, float limit) {
+               float* const* ff, int r0, int r1, float limit, const uint16_t* ctab) {
     float gbuf[NT][kGuTile], ubuf[NT][kGuTile];
     float* gp[NT];
     float* up_p[NT];
@@ -1221,24 +1264,27 @@ void iq2s_gu_n(const uint8_t* gate, const uint8_t* up, size_t rb, int nb, const 
     }
     for (int rb0 = r0; rb0 < r1; rb0 += kGuTile) {
         const int nr = std::min(kGuTile, r1 - rb0);
-        iq2s_rows_n<NT>(gate + (size_t) rb0 * rb, rb, nb, y, gp, nr);
-        iq2s_rows_n<NT>(up + (size_t) rb0 * rb, rb, nb, y, up_p, nr);
+        iq2s_rows_n<NT>(gate + (size_t) rb0 * rb, rb, nb, y, gp, nr, ctab);
+        iq2s_rows_n<NT>(up + (size_t) rb0 * rb, rb, nb, y, up_p, nr, ctab);
         swiglu_epilogue<NT>(gbuf, ubuf, ff, rb0, nr, limit);
     }
 }
 
 template <int NT>
-void iq2s_down_n(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
+void iq2s_down_n(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1,
+                 const uint16_t* ctab) {
     float* o[NT];
     for (int t = 0; t < NT; ++t) o[t] = out[t] + r0;
-    iq2s_rows_n<NT>(w + (size_t) r0 * rb, rb, nb, y, o, r1 - r0);
+    iq2s_rows_n<NT>(w + (size_t) r0 * rb, rb, nb, y, o, r1 - r0, ctab);
 }
 
 }  // namespace
 
 bool vnni_ok() { return true; }
 bool z512_ok() { return true; }
+bool iq2xxs_ok() { return iq2xxs_codes().ok; }
 bool iq2xs_ok() { return iq2xs_codes().ok; }
+bool iq2s_ok() { return iq2s_codes().ok; }
 
 void iq1s_gate_up(const uint8_t* gate, const uint8_t* up, size_t rb, int n, const void* const* act, int nt,
                   float* const* ff, int r0, int r1, float limit, int fma_mode) {
@@ -1316,15 +1362,16 @@ void iq2xxs_gate_up(const uint8_t* gate, const uint8_t* up, size_t rb, int n, co
                     float* const* ff, int r0, int r1, float limit) {
     const auto* const* y = reinterpret_cast<const block_q8_K* const*>(act);
     const int nb = n / QK_K;
+    const uint16_t* ctab = iq2xxs_codes().c;
     for (int t0 = 0; t0 < nt;) {
         const int c = next_nt_chunk(nt - t0);
         switch (c) {
-            case 6: iq2xxs_gu_n<6>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit); break;
-            case 5: iq2xxs_gu_n<5>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit); break;
-            case 4: iq2xxs_gu_n<4>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit); break;
-            case 3: iq2xxs_gu_n<3>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit); break;
-            case 2: iq2xxs_gu_n<2>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit); break;
-            default: iq2xxs_gu_n<1>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit); break;
+            case 6: iq2xxs_gu_n<6>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit, ctab); break;
+            case 5: iq2xxs_gu_n<5>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit, ctab); break;
+            case 4: iq2xxs_gu_n<4>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit, ctab); break;
+            case 3: iq2xxs_gu_n<3>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit, ctab); break;
+            case 2: iq2xxs_gu_n<2>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit, ctab); break;
+            default: iq2xxs_gu_n<1>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit, ctab); break;
         }
         t0 += c;
     }
@@ -1334,15 +1381,16 @@ void iq2xxs_down(const uint8_t* w, size_t rb, int n, const void* const* act, int
                  int r1) {
     const auto* const* y = reinterpret_cast<const block_q8_K* const*>(act);
     const int nb = n / QK_K;
+    const uint16_t* ctab = iq2xxs_codes().c;
     for (int t0 = 0; t0 < nt;) {
         const int c = next_nt_chunk(nt - t0);
         switch (c) {
-            case 6: iq2xxs_down_n<6>(w, rb, nb, y + t0, out + t0, r0, r1); break;
-            case 5: iq2xxs_down_n<5>(w, rb, nb, y + t0, out + t0, r0, r1); break;
-            case 4: iq2xxs_down_n<4>(w, rb, nb, y + t0, out + t0, r0, r1); break;
-            case 3: iq2xxs_down_n<3>(w, rb, nb, y + t0, out + t0, r0, r1); break;
-            case 2: iq2xxs_down_n<2>(w, rb, nb, y + t0, out + t0, r0, r1); break;
-            default: iq2xxs_down_n<1>(w, rb, nb, y + t0, out + t0, r0, r1); break;
+            case 6: iq2xxs_down_n<6>(w, rb, nb, y + t0, out + t0, r0, r1, ctab); break;
+            case 5: iq2xxs_down_n<5>(w, rb, nb, y + t0, out + t0, r0, r1, ctab); break;
+            case 4: iq2xxs_down_n<4>(w, rb, nb, y + t0, out + t0, r0, r1, ctab); break;
+            case 3: iq2xxs_down_n<3>(w, rb, nb, y + t0, out + t0, r0, r1, ctab); break;
+            case 2: iq2xxs_down_n<2>(w, rb, nb, y + t0, out + t0, r0, r1, ctab); break;
+            default: iq2xxs_down_n<1>(w, rb, nb, y + t0, out + t0, r0, r1, ctab); break;
         }
         t0 += c;
     }
@@ -1389,15 +1437,16 @@ void iq2s_gate_up(const uint8_t* gate, const uint8_t* up, size_t rb, int n, cons
                   float* const* ff, int r0, int r1, float limit) {
     const auto* const* y = reinterpret_cast<const block_q8_K* const*>(act);
     const int nb = n / QK_K;
+    const uint16_t* ctab = iq2s_codes().c;
     for (int t0 = 0; t0 < nt;) {
         const int c = next_nt_chunk(nt - t0);
         switch (c) {
-            case 6: iq2s_gu_n<6>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit); break;
-            case 5: iq2s_gu_n<5>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit); break;
-            case 4: iq2s_gu_n<4>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit); break;
-            case 3: iq2s_gu_n<3>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit); break;
-            case 2: iq2s_gu_n<2>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit); break;
-            default: iq2s_gu_n<1>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit); break;
+            case 6: iq2s_gu_n<6>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit, ctab); break;
+            case 5: iq2s_gu_n<5>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit, ctab); break;
+            case 4: iq2s_gu_n<4>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit, ctab); break;
+            case 3: iq2s_gu_n<3>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit, ctab); break;
+            case 2: iq2s_gu_n<2>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit, ctab); break;
+            default: iq2s_gu_n<1>(gate, up, rb, nb, y + t0, ff + t0, r0, r1, limit, ctab); break;
         }
         t0 += c;
     }
@@ -1406,15 +1455,16 @@ void iq2s_gate_up(const uint8_t* gate, const uint8_t* up, size_t rb, int n, cons
 void iq2s_down(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
     const auto* const* y = reinterpret_cast<const block_q8_K* const*>(act);
     const int nb = n / QK_K;
+    const uint16_t* ctab = iq2s_codes().c;
     for (int t0 = 0; t0 < nt;) {
         const int c = next_nt_chunk(nt - t0);
         switch (c) {
-            case 6: iq2s_down_n<6>(w, rb, nb, y + t0, out + t0, r0, r1); break;
-            case 5: iq2s_down_n<5>(w, rb, nb, y + t0, out + t0, r0, r1); break;
-            case 4: iq2s_down_n<4>(w, rb, nb, y + t0, out + t0, r0, r1); break;
-            case 3: iq2s_down_n<3>(w, rb, nb, y + t0, out + t0, r0, r1); break;
-            case 2: iq2s_down_n<2>(w, rb, nb, y + t0, out + t0, r0, r1); break;
-            default: iq2s_down_n<1>(w, rb, nb, y + t0, out + t0, r0, r1); break;
+            case 6: iq2s_down_n<6>(w, rb, nb, y + t0, out + t0, r0, r1, ctab); break;
+            case 5: iq2s_down_n<5>(w, rb, nb, y + t0, out + t0, r0, r1, ctab); break;
+            case 4: iq2s_down_n<4>(w, rb, nb, y + t0, out + t0, r0, r1, ctab); break;
+            case 3: iq2s_down_n<3>(w, rb, nb, y + t0, out + t0, r0, r1, ctab); break;
+            case 2: iq2s_down_n<2>(w, rb, nb, y + t0, out + t0, r0, r1, ctab); break;
+            default: iq2s_down_n<1>(w, rb, nb, y + t0, out + t0, r0, r1, ctab); break;
         }
         t0 += c;
     }
@@ -1426,7 +1476,9 @@ void iq2s_down(const uint8_t* w, size_t rb, int n, const void* const* act, int n
 namespace maya::kernels::cpu::iq1v {
 bool vnni_ok() { return false; }
 bool z512_ok() { return false; }
+bool iq2xxs_ok() { return false; }
 bool iq2xs_ok() { return false; }
+bool iq2s_ok() { return false; }
 void iq1s_gate_up(const uint8_t*, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, float, int) {}
 void iq1s_down(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, int) {}
 void iq1m_gate_up(const uint8_t*, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, float, bool) {}

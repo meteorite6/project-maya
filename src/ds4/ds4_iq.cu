@@ -2948,6 +2948,24 @@ static bool q6_tc_dev() {
     }
     return v == 2;
 }
+template <auto K>
+static void q6_tc_carve(cudaStream_t s) {
+    static std::atomic<signed char> done[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (done[dev].load(std::memory_order_relaxed) != 0) return;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return;
+    }
+    (void) cudaFuncSetAttribute(K, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    (void) cudaGetLastError();
+    done[dev].store(1, std::memory_order_relaxed);
+}
 static bool q6_tc_ok_4(const Jobs& J, int nj) {
     for (int i = 0; i < nj; ++i) {
         const MvJob& b = J.j[i];
@@ -4063,13 +4081,23 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
         if (q6_tc > 0 && max_c <= 16 && (max_c >= 2 || q6_tc >= 2) && q6_tc_dev()) {
             const dim3 gtc((unsigned) ((max_n + 15) / 16), (unsigned) nj);
             if (q6_tc_ok_4(J, nj)) {
-                if (max_c <= 8) pdl_launch(q6k_mv_tc_4_kernel<1>, gtc, kThreads, 0, s, J);
-                else pdl_launch(q6k_mv_tc_4_kernel<2>, gtc, kThreads, 0, s, J);
+                if (max_c <= 8) {
+                    q6_tc_carve<q6k_mv_tc_4_kernel<1>>(s);
+                    pdl_launch(q6k_mv_tc_4_kernel<1>, gtc, kThreads, 0, s, J);
+                } else {
+                    q6_tc_carve<q6k_mv_tc_4_kernel<2>>(s);
+                    pdl_launch(q6k_mv_tc_4_kernel<2>, gtc, kThreads, 0, s, J);
+                }
                 return;
             }
             if (q6_tc_ok_5(J, nj)) {
-                if (max_c <= 8) pdl_launch(q6k_mv_tc_5_kernel<1>, gtc, kThreads, 0, s, J);
-                else pdl_launch(q6k_mv_tc_5_kernel<2>, gtc, kThreads, 0, s, J);
+                if (max_c <= 8) {
+                    q6_tc_carve<q6k_mv_tc_5_kernel<1>>(s);
+                    pdl_launch(q6k_mv_tc_5_kernel<1>, gtc, kThreads, 0, s, J);
+                } else {
+                    q6_tc_carve<q6k_mv_tc_5_kernel<2>>(s);
+                    pdl_launch(q6k_mv_tc_5_kernel<2>, gtc, kThreads, 0, s, J);
+                }
                 return;
             }
         }
@@ -4088,13 +4116,13 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
         if (hold_env < 0) {
             for (int i = 0; hold56 && i < nj; ++i) {
                 const int jk = J.j[i].k;
-                hold56 = jk > 4096 || jk <= 1024 || jk == 1280 || jk == 4096;
+                hold56 = T == kQ5_K || jk > 4096 || jk <= 1024 || jk == 1280 || jk == 2304 || jk == 4096;
             }
         }
 #define MR_(NC)                                                                                                         \
     {                                                                                                                   \
         const dim3 g2((unsigned) ((max_n + kWarps * R - 1) / (kWarps * R)), (unsigned) nj);                             \
-        if (R == 2 && (T == kQ6_K || T == kQ5_K) && (NC == 5 || NC == 6) && hold56) {                                   \
+        if (R == 2 && (T == kQ6_K || T == kQ5_K) && (NC == 4 || NC == 5 || NC == 6) && hold56) {                        \
             pdl_launch(mv_rows_kernel<T, NC, 2, false, true>, g2, kThreads, 0, s, J);                                   \
             return;                                                                                                     \
         }                                                                                                               \

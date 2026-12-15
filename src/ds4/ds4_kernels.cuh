@@ -287,7 +287,7 @@ struct AttnRows {
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr,
-                 const Finish* fin = nullptr, bool* fin_done = nullptr);
+                 const Finish* fin = nullptr, bool* fin_done = nullptr, bool skip_unpack = false);
 /// Blackwell sm_120 (sm_80+) 190-TF FP16-accum sparse attention reading packed FP16 q16 directly.
 /// When o16 != nullptr and freqs != nullptr (rd=64), fuses inverse-RoPE + FP8-round directly into packed FP16 o16 (zero c.o traffic!).
 bool sparse_attn_f16(const uint16_t* q16, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,

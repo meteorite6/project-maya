@@ -2531,6 +2531,240 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
     }
 }
 
+// Grouped sparse attention over pre-unpacked contiguous BF16 scratch rows (scr->rows[t * sel_stride + i]) plus window
+// rows: G heads of one query share each coalesced warp-staged SMEM tile.  ST == kAttTile (64, 64 KB dynamic SMEM)
+// stages each 64-row tile once for both QK and PV; ST == kStage (16, 16 KB dynamic SMEM) falls back to two passes when
+// 64 KB opt-in is unavailable or (heads / G) * T > sms (keeps a single wave).  Bit-exact to sparse_attn_kernel.
+template <int G, bool kFin, int ST>
+__global__ void __launch_bounds__(kThreads) sparse_attn_contig_g_kernel(const float* __restrict__ q,
+                                                                        const uint16_t* __restrict__ win,
+                                                                        const uint16_t* __restrict__ ckv,
+                                                                        int sel_stride, AttnRows ar,
+                                                                        const float* __restrict__ sink, int heads,
+                                                                        float scale, float* __restrict__ out,
+                                                                        Finish fin) {
+    static_assert(G == 2 || G == 4 || G == 8, "G must divide kThreads / 32");
+    static_assert(ST == kAttTile || ST == kStage, "ST must be 64 or 16");
+    pdl_wait();
+    pdl_trigger();
+    constexpr int d = 512, W = 8 / G;
+    const int hb = blockIdx.x * G, t = blockIdx.y;
+    int n_win, n_sel, w0;
+    if (ar.gen) {
+        const long long ta = ar.t0 + t, pa = ar.p0 + ta;
+        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        w0 = (int) first;
+        n_win = (int) (ar.win + ta - first + 1);
+        n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
+    } else {
+        n_win = ar.nwin[t], n_sel = ar.nsel[t], w0 = ar.win0[t];
+    }
+    const uint16_t* wbase = n_win > 0 ? win + (size_t) w0 * d : nullptr;
+    const uint16_t* sbase = ckv + (size_t) t * sel_stride * d;
+    extern __shared__ __align__(16) uint16_t tile[];   // ST * 512 BF16
+    __shared__ float sc[G][kAttTile];
+    __shared__ float m_run_s[G], tile_scale_s[G], den_s[G];
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, gw = wp / W, wr = wp % W;
+    float qr[16];
+#pragma unroll
+    for (int x = 0; x < 16; ++x) qr[x] = q[((size_t) t * heads + hb + gw) * d + lane * 16 + x];
+    if (threadIdx.x < G) {
+        m_run_s[threadIdx.x] = -1e30f;
+        den_s[threadIdx.x] = 0.0f;
+    }
+    __syncthreads();
+    float o0[G], o1[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) o0[g] = o1[g] = 0.0f;
+    const int c = threadIdx.x * 2;
+    // Coalesced warp-level row staging: 32 lanes * 16 B = 512 B (half a row) per pass, 2 passes = full 1024 B row.
+    auto stage = [&](int t0, int s0, int n) {
+        for (int r = wp; r < n; r += 8) {
+            const int j = t0 + s0 + r;
+            const uint4* src =
+                (const uint4*) (j < n_win ? wbase + (size_t) j * d : sbase + (size_t) (j - n_win) * d);
+            uint4* dst = (uint4*) (tile + r * d);
+            dst[lane] = src[lane];
+            dst[lane + 32] = src[lane + 32];
+        }
+    };
+    auto qk_chunk = [&](int s0, int n) {
+#if !defined(MAYA_USE_HIP)
+#pragma unroll 2
+#endif
+        for (int r = wr; r < n; r += W) {
+            const uint16_t* vr = tile + r * d + lane * 16;
+            const uint4 a = *(const uint4*) vr;
+            const uint4 b = *(const uint4*) (vr + 8);
+            const uint16_t* pa = (const uint16_t*) &a;
+            const uint16_t* pb = (const uint16_t*) &b;
+            float s = 0.0f;
+#pragma unroll
+            for (int x = 0; x < 8; ++x) s += qr[x] * bf16f(pa[x]);
+#pragma unroll
+            for (int x = 0; x < 8; ++x) s += qr[8 + x] * bf16f(pb[x]);
+            s = warp_sum(s);
+            if (lane == 0) sc[gw][s0 + r] = s * scale;
+        }
+    };
+    auto pv_chunk = [&](int s0, int n) {
+        for (int r = 0; r < n; ++r) {
+            const uint32_t pr = *(const uint32_t*) (tile + r * d + c);
+            const float v0 = bf16f((uint16_t) (pr & 0xffffu)), v1 = bf16f((uint16_t) (pr >> 16));
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                o0[g] += sc[g][s0 + r] * v0;
+                o1[g] += sc[g][s0 + r] * v1;
+            }
+        }
+    };
+    const int total = n_win + n_sel;
+    for (int t0 = 0; t0 < total; t0 += kAttTile) {
+        const int nt = min(kAttTile, total - t0);
+        if constexpr (ST == kAttTile) {
+            stage(t0, 0, nt);
+            __syncthreads();
+            qk_chunk(0, nt);
+            __syncthreads();
+        } else {
+            for (int s0 = 0; s0 < nt; s0 += ST) {
+                const int n = min(ST, nt - s0);
+                stage(t0, s0, n);
+                __syncthreads();
+                qk_chunk(s0, n);
+                __syncthreads();
+            }
+        }
+        if (wp < G) {
+            float* scg = sc[wp];
+            float m = -INFINITY;
+            for (int j = lane; j < nt; j += 32) m = fmaxf(m, scg[j]);
+            m = warp_max(m);
+            const float m_old = m_run_s[wp];
+            const float m_new = fmaxf(m_old, m);
+            float s = 0.0f;
+            for (int j = lane; j < nt; j += 32) {
+                const float p = expf(scg[j] - m_new);
+                scg[j] = p;
+                s += p;
+            }
+            s = warp_sum(s);
+            __syncwarp();
+            if (lane == 0) {
+                tile_scale_s[wp] = expf(m_old - m_new);
+                den_s[wp] = den_s[wp] * tile_scale_s[wp] + s;
+                m_run_s[wp] = m_new;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const float cs = tile_scale_s[g];
+            o0[g] *= cs;
+            o1[g] *= cs;
+        }
+        if constexpr (ST == kAttTile) {
+            pv_chunk(0, nt);
+            __syncthreads();
+        } else {
+            for (int s0 = 0; s0 < nt; s0 += ST) {
+                const int n = min(ST, nt - s0);
+                stage(t0, s0, n);
+                __syncthreads();
+                pv_chunk(s0, n);
+                __syncthreads();
+            }
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const float den = den_s[g] + expf(sink[hb + g] - m_run_s[g]);
+        float* ov = out + ((size_t) t * heads + hb + g) * d;
+        ov[c] = o0[g] / den;
+        ov[c + 1] = o1[g] / den;
+    }
+    if constexpr (kFin) {
+        __syncthreads();
+        for (int g = 0; g < G; ++g) {
+            const long long v = (long long) t * heads + hb + g;
+            float* ov = out + (size_t) v * d;
+            finish_vec<false>(ov, d, fin, fin.rd > 0 ? fin.pos + (int) (v / fin.vpp) * fin.pos_step : 0,
+                              fin.dst != nullptr ? fin.dst + v * fin.dst_stride : nullptr, v);
+        }
+    }
+}
+
+template <auto K>
+static void k_max_shared(cudaStream_t s) {
+#if !defined(MAYA_USE_HIP)
+    static std::atomic<signed char> done[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (done[dev].load(std::memory_order_relaxed) != 0) return;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return;
+    }
+    (void) cudaFuncSetAttribute(K, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    (void) cudaGetLastError();
+    done[dev].store(1, std::memory_order_relaxed);
+#else
+    (void) s;
+#endif
+}
+
+template <auto K>
+static bool k_optin_smem(cudaStream_t s, int bytes) {
+#if !defined(MAYA_USE_HIP)
+    static std::atomic<signed char> state[64];   // 0: unset, 1: no, 2: yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const int v = state[dev].load(std::memory_order_relaxed);
+    if (v != 0) return v == 2;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int optin = 0;
+    const bool ok = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+                    optin >= bytes + 4096 &&
+                    cudaFuncSetAttribute(K, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) == cudaSuccess;
+    if (ok)
+        (void) cudaFuncSetAttribute(K, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    (void) cudaGetLastError();
+    state[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
+    return ok;
+#else
+    (void) s;
+    (void) bytes;
+    return false;
+#endif
+}
+
+template <int G, bool kFin>
+static void launch_sparse_attn_contig_g(bool want64, dim3 grid, cudaStream_t s, const float* q, const uint16_t* win,
+                                        const uint16_t* ckv, int sel_stride, const AttnRows& a, const float* sink,
+                                        int heads, float scale, float* out, const Finish& fin) {
+    constexpr int kSm64 = kAttTile * 512 * (int) sizeof(uint16_t);
+    constexpr int kSm16 = kStage * 512 * (int) sizeof(uint16_t);
+    if (want64 && k_optin_smem<sparse_attn_contig_g_kernel<G, kFin, kAttTile>>(s, kSm64)) {
+        pdl_launch(sparse_attn_contig_g_kernel<G, kFin, kAttTile>, grid, kThreads, (size_t) kSm64, s, q, win, ckv,
+                   sel_stride, a, sink, heads, scale, out, fin);
+    } else {
+        k_max_shared<sparse_attn_contig_g_kernel<G, kFin, kStage>>(s);
+        pdl_launch(sparse_attn_contig_g_kernel<G, kFin, kStage>, grid, kThreads, (size_t) kSm16, s, q, win, ckv,
+                   sel_stride, a, sink, heads, scale, out, fin);
+    }
+}
+
 // ---------------------------------------------------------------- sparse attention on RDNA 3 / 4's matrix cores
 // kAttnWmma: 16 heads of one query a block; each tile of 16 selected rows staged once as BF16 (as the packed kernel),
 // the dots and the weighted sums as v_wmma_f32_16x16x16_bf16 with the query and the probabilities each a BF16 high
@@ -5956,9 +6190,11 @@ static bool gemv_f32_pair_t(const TW* W0, int n0, float* y0, const TW* W1, int n
     else if (router_rows_env() == 0 || router_rows_env() == 2)   // (DS4_ROUTER_ROWS 2 / 0: T <= kWin here)
         raw_launch(gemv_f32_pair_tok_kernel<TW>, dim3(b0 + b1 + bx, T), kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k,
                    ldy, xc ? xdst : nullptr, xpitch);
-    else   // (=2, a window's rows)
+    else {   // (=2, a window's rows)
+        k_max_shared<gemv_f32_pair_rows_kernel<TW>>(s);
         raw_launch(gemv_f32_pair_rows_kernel<TW>, dim3(b0 + b1, cdiv(T, kGemvT)), kThreads, 0, s, W0, n0, y0, W1, n1,
                    y1, x, k, T, ldy);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 template <typename TW>
@@ -6219,8 +6455,17 @@ void topk(const float* vals, long long stride, int T, const Rows& r, const int* 
             }
             nmax = std::max(nmax, n), kmax = std::max(kmax, k);
         }
-        if (nmax >= kTopkSegMin && kmax <= sc->K) {
-            const int P = std::min(sc->P, std::max(2, (nmax + kTopkSeg - 1) / kTopkSeg));
+        static const int seg_min_env = [] {
+            const char* e = std::getenv("DS4_TOPK_SEG_MIN");
+            return e != nullptr && e[0] != '\0' ? std::atoi(e) : -1;
+        }();
+        const int seg_min =
+            seg_min_env > 0 ? std::max(1024, seg_min_env)
+                            : (seg_min_env == 0 ? kTopkSegMin : (T <= 8 ? 4096 : kTopkSegMin));
+        if (sc->P >= 2 && nmax >= seg_min && kmax <= sc->K &&
+            (nmax >= kTopkSegMin || nmax > 2 * std::max(1, kmax))) {
+            const int seg_sz = nmax < kTopkSegMin ? std::max(4096, 2 * std::max(1, kmax)) : kTopkSeg;
+            const int P = std::min(sc->P, std::max(2, (nmax + seg_sz - 1) / seg_sz));
             pdl_launch(topk_seg_kernel, dim3(P, T), 1024, 0, s, vals, stride, r, P, sc->K, sc->val, sc->idx, sc->cnt, sc->kth);
             static std::atomic<int> merge_cap[64];   // (each device's cap, its shared memory opted in; 0: not yet)
             int dev = 0;
@@ -6685,7 +6930,8 @@ void rope_q_f16_inplace(uint16_t* q16, int T, int heads, int hd, int rd, int pos
 
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
-                 int ckv_fmt, int heads_per_block, const AttnScratch* scr, const Finish* fin, bool* fin_done) {
+                 int ckv_fmt, int heads_per_block, const AttnScratch* scr, const Finish* fin, bool* fin_done,
+                 bool skip_unpack) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: a - the window's rows, its first window row and its selection's count)
     if (fin_done != nullptr) *fin_done = false;
     if (d != 512 || (ckv_fmt != kKvFp4 && ckv_fmt != kKvBf16)) {
@@ -6737,15 +6983,57 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     // the BF16 rows' kernel itself (heads_per_block -1: this way at any T)
     const bool few = heads_per_block == -1 || (heads_per_block == 0 && T <= kAttnScratchT);   // (0: attn_few)
     if (few && attn_scr_fits(T, sel_stride, scr)) {
-        pdl_launch(unpack_sel_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, (const uint8_t*) ckv, sel, sel_stride, a,
-                   scr->cap, scr->rows);
+        if (!skip_unpack && ckv != nullptr)
+            pdl_launch(unpack_sel_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, (const uint8_t*) ckv, sel,
+                       sel_stride, a, scr->cap, scr->rows);
+        const bool can_fin =
+            fin != nullptr && fin->pdst == nullptr && fin->q8 == nullptr && fin->vpp >= 1 && d <= kFinMax * kThreads;
+        if (heads_per_block == 0 && T >= 2 && ((uintptr_t) win & 15u) == 0 && ((uintptr_t) scr->rows & 15u) == 0) {
+            static const int cg_env = [] {
+                const char* e = std::getenv("DS4_ATTN_CONTIG_G");
+                return e != nullptr && e[0] != '\0' ? std::atoi(e) : -1;
+            }();
+            static const int st_env = [] {
+                const char* e = std::getenv("DS4_ATTN_CONTIG_ST");
+                return e != nullptr && e[0] != '\0' ? std::atoi(e) : 0;
+            }();
+            const int cg = cg_env < 0 ? 4 : cg_env;
+            if ((cg == 2 || cg == 4 || cg == 8) && heads % cg == 0) {
+                const dim3 grid(heads / cg, T);
+                const bool want64 = st_env == 64 || (st_env == 0 && (heads / cg) * T <= sm_count());
+                const Finish fv = can_fin ? *fin : Finish();
+                if (can_fin) {
+                    if (cg == 8)
+                        launch_sparse_attn_contig_g<8, true>(want64, grid, s, q, win, scr->rows, scr->cap, a, sink,
+                                                             heads, scale, out, fv);
+                    else if (cg == 4)
+                        launch_sparse_attn_contig_g<4, true>(want64, grid, s, q, win, scr->rows, scr->cap, a, sink,
+                                                             heads, scale, out, fv);
+                    else
+                        launch_sparse_attn_contig_g<2, true>(want64, grid, s, q, win, scr->rows, scr->cap, a, sink,
+                                                             heads, scale, out, fv);
+                    if (fin_done != nullptr) *fin_done = true;
+                } else {
+                    if (cg == 8)
+                        launch_sparse_attn_contig_g<8, false>(want64, grid, s, q, win, scr->rows, scr->cap, a, sink,
+                                                              heads, scale, out, fv);
+                    else if (cg == 4)
+                        launch_sparse_attn_contig_g<4, false>(want64, grid, s, q, win, scr->rows, scr->cap, a, sink,
+                                                              heads, scale, out, fv);
+                    else
+                        launch_sparse_attn_contig_g<2, false>(want64, grid, s, q, win, scr->rows, scr->cap, a, sink,
+                                                              heads, scale, out, fv);
+                }
+                return;
+            }
+        }
 #if !defined(MAYA_USE_HIP)
         if (T == 1)   // (V100: the loads ahead pay for the decode's kernel at one query, not at more)
             pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
                        heads, d, scale, out, Finish());
         else
 #endif
-        if (fin != nullptr && fin->pdst == nullptr && fin->q8 == nullptr && fin->vpp >= 1 && d <= kFinMax * kThreads) {
+        if (can_fin) {
             pdl_launch(sparse_attn_kernel<true, 0, true>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
                        scr->cap, a, sink, heads, d, scale, out, *fin);   // (DS4_FIN_FOLD: the output's finish in it)
             if (fin_done != nullptr) *fin_done = true;
