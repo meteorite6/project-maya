@@ -237,10 +237,12 @@ public:
         std::unique_lock<std::mutex> lk(mu_);
         if (quit_) return;
         const uint64_t target = ++flush_gen_;
+        ++flush_waiters_;
         lk.unlock();
         PostQueuedCompletionStatus(iocp_, 0, kWakeKey, nullptr);
         lk.lock();
-        flush_cv_.wait(lk, [&] { return quit_ || flush_done_ >= target; });
+        flush_cv_.wait(lk, [&] { return quit_ || (flush_done_ >= target && mq_.empty() && mq_active_ == 0); });
+        --flush_waiters_;
 #endif
     }
     bool iocp_active() const {
@@ -467,6 +469,23 @@ private:
             return ok || GetLastError() == ERROR_IO_PENDING;
         };
 
+        struct MarkDone {
+            IoQueue* self;
+            ~MarkDone() {
+                {
+                    std::lock_guard<std::mutex> lk(self->mu_);
+                    self->iocp_done_ = true;
+                }
+                self->cv_.notify_all();
+            }
+        } mark_done_{this};
+        auto enqueue_sync = [&](const Job& j) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                mq_.push_back(j);
+            }
+            cv_.notify_one();
+        };
         int inflight = 0;
         auto last_t = std::chrono::steady_clock::now();
         for (;;) {
@@ -487,7 +506,7 @@ private:
                                         !(j.map != nullptr && os::resident(j.map, (size_t) j.len)) &&
                                         (ph = get_priv_handle(j.dfd)) != INVALID_HANDLE_VALUE;
                 if (!can_direct) {
-                    run_sync_job(j);
+                    enqueue_sync(j);
                     continue;
                 }
                 const int si = free_list.back();
@@ -504,7 +523,7 @@ private:
                     ++inflight;
                     iocp_inflight_.store(inflight, std::memory_order_seq_cst);
                 } else {
-                    run_sync_job(j);
+                    enqueue_sync(j);
                 }
             }
 
@@ -566,10 +585,10 @@ private:
                     if (read_ok) {
                         finish_job(cj, true, lead, true);
                     } else {
-                        // Fallback to buffered pread_par if direct failed.
-                        const bool bok = os::pread_par(cj.fd, cj.dst + lead, cj.len, cj.off);
-                        if (bok) buffered_.fetch_add(cj.len, std::memory_order_relaxed);
-                        finish_job(cj, bok, lead, false);
+                        // Offload buffered fallback to mem_loop workers so the single IOCP dispatcher never blocks.
+                        Job bj = cj;
+                        bj.dfd = os::kBadFd;
+                        enqueue_sync(bj);
                     }
                 }
                 // Non-blocking drain of any already-queued completions before submitting next batch.
@@ -586,18 +605,29 @@ private:
             Job j;
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return quit_ || !mq_.empty(); });
-                if (quit_ && mq_.empty()) return;
+                cv_.wait(lk, [&] { return (quit_ && iocp_done_) || !mq_.empty(); });
+                if (quit_ && iocp_done_ && mq_.empty()) return;
                 j = mq_.front();
                 mq_.pop_front();
+                ++mq_active_;
             }
             run_sync_job(j);
+            bool wake_flush = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                --mq_active_;
+                wake_flush = flush_waiters_ > 0 && mq_.empty() && mq_active_ == 0;
+            }
+            if (wake_flush) flush_cv_.notify_all();
         }
     }
     HANDLE iocp_ = nullptr;
     bool use_iocp_ = false;
+    bool iocp_done_ = false;
     int iocp_qd_ = 24;
     int iocp_qd_pre_ = 16;
+    int mq_active_ = 0;
+    int flush_waiters_ = 0;
     std::atomic<int> iocp_inflight_{0};
     std::deque<Job> mq_;
     std::condition_variable flush_cv_;

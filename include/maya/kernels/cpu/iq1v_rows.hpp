@@ -11,8 +11,10 @@ namespace maya::kernels::cpu::iq1v {
 
 /// True when this build compiled the AVX-512 VNNI (F/BW/VL/DQ/VNNI + BMI2) IQ1_S / IQ1_M kernels.
 bool vnni_ok();
-/// True when this build compiled the AVX-512 VBMI+BITALG+VNNI IQ2_XXS kernels.
+/// True when this build compiled the AVX-512 VBMI+BITALG+VNNI IQ2_XXS / IQ2_S kernels.
 bool z512_ok();
+/// True when this build compiled the AVX-512 VBMI+BITALG+VNNI IQ2_XS kernel and its 2-bit grid table validated.
+bool iq2xs_ok();
 
 /// Fused gate/up + SiLU (optional pre-SiLU clamp when limit > 0) for rows [r0, r1) and nt tokens.
 /// fma_mode: bit 0 = FMA in block delta accumulation (IQ1_S), bit 1 = FMA in final delta combine (IQ1_S / IQ1_M).
@@ -29,5 +31,13 @@ void iq1m_down(const uint8_t* w, size_t rb, int n, const void* const* act, int n
 void iq2xxs_gate_up(const uint8_t* gate, const uint8_t* up, size_t rb, int n, const void* const* act, int nt,
                     float* const* ff, int r0, int r1, float limit);
 void iq2xxs_down(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1);
+
+void iq2xs_gate_up(const uint8_t* gate, const uint8_t* up, size_t rb, int n, const void* const* act, int nt,
+                   float* const* ff, int r0, int r1, float limit);
+void iq2xs_down(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1);
+
+void iq2s_gate_up(const uint8_t* gate, const uint8_t* up, size_t rb, int n, const void* const* act, int nt,
+                  float* const* ff, int r0, int r1, float limit);
+void iq2s_down(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1);
 
 }  // namespace maya::kernels::cpu::iq1v

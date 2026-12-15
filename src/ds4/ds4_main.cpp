@@ -284,10 +284,10 @@ void prof_line(const maya::ds4::Stats& s0, const maya::ds4::Stats& s) {
         double d[6], sd = 0;
         for (int i = 0; i < 6; ++i) sd += (d[i] = (s.prof_dev_ms[dv][i] - s0.prof_dev_ms[dv][i]) / pw);
         if (sd <= 0) continue;
-        std::fprintf(stderr, "GPU%d per window (DS4_PROF): %.3f ms - between layers %.3f, attention %.3f, routing + "
+        std::fprintf(stderr, "GPU%d per window (DS4_PROF): %.3f ms%s - between layers %.3f, attention %.3f, routing + "
                              "shared expert %.3f, experts gate/up %.3f, waiting for the CPU lane %.3f, down + post "
                              "%.3f; %.2f rows a window, %lld windows\n",
-                     dv, sd, d[0], d[1], d[2], d[3], d[4], d[5], rows,
+                     dv, sd, st_w > 0.0 ? " (excl. stream+group)" : "", d[0], d[1], d[2], d[3], d[4], d[5], rows,
                      (long long) (s.prof_tokens - s0.prof_tokens));
     }
     // (the attention's detail, where the whole profiled window had the stages: what the old stage 1 missed - the hc

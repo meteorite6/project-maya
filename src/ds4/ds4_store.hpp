@@ -41,6 +41,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 namespace maya::ds4 {
 
@@ -72,6 +75,11 @@ public:
         std::vector<std::string> paths;
     };
     enum Policy { kLru = 0, kLfu = 1 };
+    enum GuessEvict {
+        kGuessEvictAny = 0,    // legacy: may evict any unpinned ready slot
+        kGuessNoEvict = 1,     // only take a free slot or grow (never evict)
+        kGuessEvictCold = 2,   // free/grow, else oldest unpinned ready unused guess or heat==0 (plus guess_reserve cap)
+    };
     /// (tests) a read about to start
     struct ReadNote {
         int layer, e, r;
@@ -96,6 +104,17 @@ public:
         std::function<uint8_t*(void*, size_t)> map_chunk;   // optional: pin & map chunk for GPU zero-copy -> device ptr
         std::function<void(void*)> unmap_chunk;             // optional: unpin chunk before os::anon_free
         size_t pin_budget = 0;                              // optional max bytes to pin (0: unlimited)
+        // Optional profile-weighted class budgets (empty: legacy uniform split by total_exps * slot_bytes).
+        // [layer][e] positive weight (e.g. per-layer normalized share; <= 0 excluded for VRAM-resident/unseen).
+        std::vector<std::vector<float>> expert_weight;
+        std::vector<int> layer_resident;   // optional [layer] VRAM-resident expert count (subtracted from total_exps)
+        // When pin_budget > 0 && pin_budget < budget_bytes(), prioritize classes by max layer_pin_prio (or slot_bytes
+        // when layer_pin_prio is empty and pin_large_first is true) via per-class whole-chunk pin caps.
+        bool pin_large_first = false;
+        std::vector<float> layer_pin_prio;
+        int wait_spin_us = 150;         // bounded spin in next() before done_cv_.wait_for (0: disable)
+        size_t guess_reserve = 0;       // max slots/class kGuessEvictCold may fill by evicting LFU victim
+        size_t guess_max_queued = 0;    // cap on queued lookahead guesses in experts (0: unlimited)
     };
     /// counters (any thread): asks served from a slot, asks read (or not: no_slot), the lookahead's guesses (asked for
     /// later, given up unasked, dropped unread), slots given up for another expert, reads failed, experts put, bytes
@@ -191,7 +210,7 @@ public:
         // Group layers into exact page-aligned size classes so smaller layers do not waste padding RAM.
         cls_of_.assign(geo_.size(), -1);
         classes_.clear();
-        uint64_t total_cap = 0;
+        uint64_t total_cap = 0, non_res_cap = 0;
         for (size_t l = 0; l < geo_.size(); ++l) {
             const Geo& g = geo_[l];
             if (g.n_exp <= 0) continue;
@@ -213,29 +232,98 @@ public:
                 ci = (int) classes_.size() - 1;
             }
             cls_of_[l] = ci;
-            classes_[(size_t) ci].total_exps += (size_t) g.n_exp;
+            SClass& sc = classes_[(size_t) ci];
+            sc.total_exps += (size_t) g.n_exp;
+            const size_t res = l < cfg_.layer_resident.size()
+                                   ? (size_t) std::max(0, std::min(g.n_exp, cfg_.layer_resident[l]))
+                                   : 0;
+            const size_t nr = (size_t) g.n_exp - res;
+            sc.non_res_exps += nr;
             total_cap += (uint64_t) g.n_exp * (uint64_t) sb;
+            non_res_cap += (uint64_t) nr * (uint64_t) sb;
+            if (l < cfg_.layer_pin_prio.size()) {
+                const float pr = cfg_.layer_pin_prio[l];
+                if (pr == pr && (!sc.has_pin_prio || pr > sc.pin_prio)) {
+                    sc.pin_prio = pr;
+                    sc.has_pin_prio = true;
+                }
+            }
         }
         if (classes_.empty() || total_cap == 0) {
             err = "the RAM store: no layer of experts to hold";
             return false;
         }
-        // Split budget proportionally across size classes by each class's total bytes.
-        size_t used_b = 0;
-        for (SClass& sc : classes_) {
-            const double share = (double) ((uint64_t) sc.total_exps * (uint64_t) sc.slot_bytes) / (double) total_cap;
-            const size_t want = (size_t) ((double) cfg_.budget * share / (double) sc.slot_bytes);
-            sc.nmax = std::min(sc.total_exps, want);
-            used_b += sc.nmax * sc.slot_bytes;
+        const bool have_res = !cfg_.layer_resident.empty();
+        struct Cand {
+            double hpb;
+            float w;
+            int ci;
+        };
+        std::vector<Cand> cands;
+        for (size_t l = 0; l < geo_.size() && l < cfg_.expert_weight.size(); ++l) {
+            const int ci = cls_of_[l];
+            if (ci < 0) continue;
+            const auto& lw = cfg_.expert_weight[l];
+            const size_t ne = std::min((size_t) geo_[l].n_exp, lw.size());
+            const double inv_sb = 1.0 / (double) classes_[(size_t) ci].slot_bytes;
+            for (size_t e = 0; e < ne; ++e)
+                if (lw[e] > 0.0f) cands.push_back({(double) lw[e] * inv_sb, lw[e], ci});
         }
-        // Distribute remaining budget round-robin to any class that still has capacity.
-        for (bool added = true; added;) {
-            added = false;
-            for (SClass& sc : classes_) {
-                if (sc.nmax < sc.total_exps && used_b + sc.slot_bytes <= cfg_.budget) {
+        size_t used_b = 0;
+        if (!cands.empty()) {
+            // Greedy hits-per-byte (weight / slot_bytes) allocation across size classes.
+            std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+                if (a.hpb != b.hpb) return a.hpb > b.hpb;
+                if (a.w != b.w) return a.w > b.w;
+                return a.ci < b.ci;
+            });
+            for (SClass& sc : classes_) sc.nmax = 0;
+            // Reserve 1 slot per active class with non-resident capacity so no class can starve to 0.
+            std::vector<size_t> skip(classes_.size(), 0);
+            for (size_t k = 0; k < classes_.size(); ++k) {
+                SClass& sc = classes_[k];
+                const size_t cap_c = (have_res && non_res_cap > 0) ? sc.non_res_exps : sc.total_exps;
+                if (cap_c > 0 && used_b + sc.slot_bytes <= cfg_.budget) {
+                    sc.nmax = 1;
+                    skip[k] = 1;
+                    used_b += sc.slot_bytes;
+                }
+            }
+            for (const Cand& x : cands) {
+                SClass& sc = classes_[(size_t) x.ci];
+                const size_t cap_c = (have_res && non_res_cap > 0) ? sc.non_res_exps : sc.total_exps;
+                if (skip[(size_t) x.ci] > 0) {
+                    --skip[(size_t) x.ci];
+                    continue;
+                }
+                if (sc.nmax < cap_c && used_b + sc.slot_bytes <= cfg_.budget) {
                     ++sc.nmax;
                     used_b += sc.slot_bytes;
-                    added = true;
+                }
+            }
+        } else {
+            // Split budget proportionally across size classes by each class's non-resident bytes (legacy: total_exps).
+            const uint64_t denom = (have_res && non_res_cap > 0) ? non_res_cap : total_cap;
+            for (SClass& sc : classes_) {
+                const size_t ex = (have_res && non_res_cap > 0) ? sc.non_res_exps : sc.total_exps;
+                const double share = (double) ((uint64_t) ex * (uint64_t) sc.slot_bytes) / (double) denom;
+                const size_t want = (size_t) ((double) cfg_.budget * share / (double) sc.slot_bytes);
+                sc.nmax = std::min(ex, want);
+                used_b += sc.nmax * sc.slot_bytes;
+            }
+        }
+        // Distribute remaining budget round-robin: first up to non-resident capacity, then up to total_exps.
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 0 && !(have_res && non_res_cap > 0)) continue;
+            for (bool added = true; added;) {
+                added = false;
+                for (SClass& sc : classes_) {
+                    const size_t lim = pass == 0 ? sc.non_res_exps : sc.total_exps;
+                    if (sc.nmax < lim && used_b + sc.slot_bytes <= cfg_.budget) {
+                        ++sc.nmax;
+                        used_b += sc.slot_bytes;
+                        added = true;
+                    }
                 }
             }
         }
@@ -248,6 +336,32 @@ public:
                 std::max(max_chunk_bytes_, std::min(sc.chunk_slots, std::max<size_t>(1, sc.nmax)) * sc.slot_bytes);
         }
         budget_bytes_ = used_b;
+        pin_order_.resize(classes_.size());
+        for (size_t k = 0; k < classes_.size(); ++k) pin_order_[k] = k;
+        pin_prio_on_ = cfg_.pin_budget > 0 && cfg_.pin_budget < used_b && classes_.size() > 1 &&
+                       (!cfg_.layer_pin_prio.empty() || cfg_.pin_large_first);
+        if (pin_prio_on_) {
+            for (SClass& sc : classes_)
+                if (!sc.has_pin_prio) sc.pin_prio = (float) sc.slot_bytes;
+            std::stable_sort(pin_order_.begin(), pin_order_.end(), [&](size_t a, size_t b) {
+                if (classes_[a].pin_prio != classes_[b].pin_prio) return classes_[a].pin_prio > classes_[b].pin_prio;
+                return classes_[a].slot_bytes > classes_[b].slot_bytes;
+            });
+            size_t rem = cfg_.pin_budget;
+            for (size_t k : pin_order_) {
+                SClass& sc = classes_[k];
+                size_t cap = 0, left = sc.nmax;
+                while (left > 0) {
+                    const size_t n = std::min(sc.chunk_slots, left);
+                    const size_t cb = n * sc.slot_bytes;
+                    if (cb > rem) break;
+                    cap += cb;
+                    rem -= cb;
+                    left -= n;
+                }
+                sc.pin_cap = cap;
+            }
+        }
         if (nmax_ == 0) {
             err = "the RAM store: its size holds no expert";
             return false;
@@ -316,6 +430,7 @@ public:
                     }
                 }
                 for (size_t i = 0; i < sc.nalloc; ++i) slots_[sc.first + i].dev_base = nullptr;
+                sc.pinned_bytes = 0;
             }
             pinned_bytes_.store(0, std::memory_order_relaxed);
         }
@@ -350,11 +465,10 @@ public:
                     break;
                 }
                 bool found = false;
-                for (SClass& sc : classes_) {
+                for (size_t k : pin_order_) {
+                    SClass& sc = classes_[k];
                     for (Chunk& ch : sc.chunks) {
-                        if (ch.dev_ptr == nullptr &&
-                            (cfg_.pin_budget == 0 ||
-                             pinned_bytes_.load(std::memory_order_relaxed) + ch.bytes <= cfg_.pin_budget)) {
+                        if (ch.dev_ptr == nullptr && can_pin_chunk(sc, ch.bytes)) {
                             ptr = ch.ptr;
                             bytes = ch.bytes;
                             pinning_ptr_ = ptr;
@@ -388,6 +502,7 @@ public:
                             const size_t base_idx = sc.first + off;
                             for (size_t i = 0; i < c_slots; ++i)
                                 slots_[base_idx + i].dev_base = dp + i * sc.slot_bytes;
+                            sc.pinned_bytes += bytes;
                             pinned_bytes_.fetch_add(bytes, std::memory_order_relaxed);
                             attached = true;
                             break;
@@ -432,42 +547,53 @@ public:
         h.st.assign((size_t) n, kNone);
         h.given.assign((size_t) n, 0);
         if (!covers(layer)) return;
-        std::lock_guard<std::mutex> lk(mu_);
-        for (int i = 0; i < n; ++i) {
-            const int e = es[i];
-            if (e < 0 || e >= geo_[(size_t) layer].n_exp) continue;
-            ask(layer, e);
-            int s = where_[(size_t) layer][(size_t) e];
-            if (s >= 0) {
-                settle(s);   // (a failed read lets its slot go)
-                s = where_[(size_t) layer][(size_t) e];
-            }
-            if (s >= 0) {
-                Slot& sp = slots_[(size_t) s];
-                if (sp.guess) {
-                    counts_.guess_used.fetch_add(1, std::memory_order_relaxed);
-                    sp.guess = false;
-                    if (sp.state == kLoading) promote(s);
-                } else if (sp.state == kReady) {
-                    counts_.hits.fetch_add(1, std::memory_order_relaxed);
+        std::vector<Job> batch;
+        size_t wake_n = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (int i = 0; i < n; ++i) {
+                const int e = es[i];
+                if (e < 0 || e >= geo_[(size_t) layer].n_exp) continue;
+                ask(layer, e);
+                int s = where_[(size_t) layer][(size_t) e];
+                if (s >= 0) {
+                    settle(s);   // (a failed read lets its slot go)
+                    s = where_[(size_t) layer][(size_t) e];
                 }
-                ++sp.pin;
-                unlink(s);
-                link_back(s);
+                if (s >= 0) {
+                    Slot& sp = slots_[(size_t) s];
+                    if (sp.guess) {
+                        counts_.guess_used.fetch_add(1, std::memory_order_relaxed);
+                        sp.guess = false;
+                        --classes_[(size_t) sp.cls].n_guess;
+                        if (sp.state == kLoading) wake_n += promote(s);
+                    } else if (sp.state == kReady) {
+                        counts_.hits.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    ++sp.pin;
+                    unlink(s);
+                    link_back(s);
+                    h.slot[(size_t) i] = s;
+                    h.st[(size_t) i] = sp.state == kReady ? kHit : kMiss;
+                    continue;
+                }
+                counts_.misses.fetch_add(1, std::memory_order_relaxed);
+                s = take_slot(cls_of_[(size_t) layer], true);
+                if (s < 0) {
+                    counts_.no_slot.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                fill(s, layer, e, false, 1, false, &batch);
                 h.slot[(size_t) i] = s;
-                h.st[(size_t) i] = sp.state == kReady ? kHit : kMiss;
-                continue;
+                h.st[(size_t) i] = kMiss;
             }
-            counts_.misses.fetch_add(1, std::memory_order_relaxed);
-            s = take_slot(cls_of_[(size_t) layer], true);
-            if (s < 0) {
-                counts_.no_slot.fetch_add(1, std::memory_order_relaxed);
-                continue;
+            if (!batch.empty()) {
+                std::lock_guard<std::mutex> qk(q_mu_);
+                for (const Job& j : batch) demand_q_.push_back(j);
+                wake_n += batch.size();
             }
-            fill(s, layer, e, false, 1, false);
-            h.slot[(size_t) i] = s;
-            h.st[(size_t) i] = kMiss;
         }
+        wake_readers(wake_n);
     }
     /// The hold's experts not handed out yet that can be computed now, into `out`: the held ones and the ones without
     /// a slot at once, a miss once its read has landed (failed: kNone, read it in place).  wait: until there is at least
@@ -477,11 +603,8 @@ public:
         std::chrono::steady_clock::time_point t0{};
         bool waited = false;
         for (;;) {
-            uint64_t seen;
-            {
-                std::lock_guard<std::mutex> lk(done_mu_);   // (before the look: a read landing after it wakes the wait)
-                seen = done_;
-            }
+            // (before the look: a read landing after it increments done_ and wakes the wait)
+            const uint64_t seen = done_.load(std::memory_order_acquire);
             bool pending = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -511,8 +634,22 @@ public:
                 waited = true;
                 t0 = std::chrono::steady_clock::now();
             }
-            std::unique_lock<std::mutex> lk(done_mu_);
-            done_cv_.wait_for(lk, std::chrono::milliseconds(2), [&] { return done_ != seen; });
+            // Short bounded spin avoids ~0.3-0.5 ms Windows CV wakeup latency on fast NVMe miss completions.
+            bool changed = false;
+            if (cfg_.wait_spin_us > 0) {
+                const auto spin_t0 = std::chrono::steady_clock::now();
+                const auto spin_lim = std::chrono::microseconds(cfg_.wait_spin_us);
+                for (int sp = 0; sp < (1 << 20); ++sp) {
+                    if (done_.load(std::memory_order_acquire) != seen) {
+                        changed = true;
+                        break;
+                    }
+                    cpu_pause();
+                    if ((sp & 0xff) == 0xff && std::chrono::steady_clock::now() - spin_t0 >= spin_lim) break;
+                }
+            }
+            if (changed) continue;
+            wait_done(seen, 2);
         }
         if (waited)
             counts_.wait_ns.fetch_add(
@@ -539,14 +676,52 @@ public:
     }
 
     /// The lookahead's guess: (layer, e) read behind every demand read, unpinned, unless it is here or on its way.
-    bool guess(int layer, int e) {
+    bool guess(int layer, int e, GuessEvict mode = kGuessEvictAny) {
         if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) return false;
-        std::lock_guard<std::mutex> lk(mu_);
-        if (where_[(size_t) layer][(size_t) e] >= 0) return false;
-        const int s = take_slot(cls_of_[(size_t) layer], true);
-        if (s < 0) return false;
-        fill(s, layer, e, true, 0, false);
-        counts_.guesses.fetch_add(1, std::memory_order_relaxed);
+        size_t wake_n = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (where_[(size_t) layer][(size_t) e] >= 0) return false;
+            if (cfg_.guess_max_queued > 0) {
+                std::lock_guard<std::mutex> qk(q_mu_);
+                if (guess_q_.size() / 3 >= cfg_.guess_max_queued) return false;
+            }
+            const int k = cls_of_[(size_t) layer];
+            int s = -1;
+            if (mode == kGuessEvictAny) {
+                s = take_slot(k, true);
+            } else if (mode == kGuessNoEvict) {
+                s = take_slot(k, false);
+            } else {   // kGuessEvictCold
+                s = take_slot(k, false);
+                if (s < 0 && k >= 0 && (size_t) k < classes_.size()) {
+                    SClass& sc = classes_[(size_t) k];
+                    int v = victim_cold(k, layer);
+                    if (v < 0 && sc.free.empty() && cfg_.guess_reserve > 0 && sc.n_guess < cfg_.guess_reserve)
+                        v = victim(k, layer);
+                    if (v >= 0) {
+                        if (slots_[(size_t) v].guess) counts_.guess_wasted.fetch_add(1, std::memory_order_relaxed);
+                        counts_.evicted.fetch_add(1, std::memory_order_relaxed);
+                        drop(v);
+                    }
+                    if (!sc.free.empty()) {
+                        s = sc.free.back();
+                        sc.free.pop_back();
+                    }
+                }
+            }
+            if (s < 0) return false;
+            std::vector<Job> batch;
+            batch.reserve(3);
+            fill(s, layer, e, true, 0, mode != kGuessEvictAny, &batch);
+            {
+                std::lock_guard<std::mutex> qk(q_mu_);
+                for (const Job& j : batch) guess_q_.push_back(j);
+            }
+            wake_n = batch.size();
+            counts_.guesses.fetch_add(1, std::memory_order_relaxed);
+        }
+        wake_readers(wake_n);
         return true;
     }
     /// The guesses for layers up to `layer` (the token is past them) still all queued: dropped unread, their slots
@@ -591,6 +766,16 @@ public:
     /// earlier ones in the policy's order, so the coldest is the first to give way.  Returns how many were read.
     size_t preload(const std::vector<std::pair<int, int>>& list, size_t leave) {
         std::vector<int> mine;
+        std::vector<Job> batch;
+        auto push_batch_locked = [&]() -> size_t {
+            if (batch.empty()) return 0;
+            const size_t nq = batch.size();
+            std::lock_guard<std::mutex> qk(q_mu_);
+            for (const Job& j : batch) demand_q_.push_back(j);
+            batch.clear();
+            return nq;
+        };
+        size_t tail_wake = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t room = nmax_ > leave ? nmax_ - leave : 0;
@@ -598,23 +783,24 @@ public:
                 const int layer = list[k].first, e = list[k].second;
                 if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) continue;
                 if (where_[(size_t) layer][(size_t) e] >= 0) continue;
-                const int s = take_slot(cls_of_[(size_t) layer], false);
+                // Flush pending jobs before grow() so NVMe reads overlap with cudaHostRegister of the next chunk.
+                const int ci = cls_of_[(size_t) layer];
+                if (!batch.empty() && ci >= 0 && (size_t) ci < classes_.size() && classes_[(size_t) ci].free.empty())
+                    wake_readers(push_batch_locked());
+                const int s = take_slot(ci, false);
                 if (s < 0) continue;
-                fill(s, layer, e, false, 0, true);
+                fill(s, layer, e, false, 0, true, &batch);
                 mine.push_back(s);
             }
+            tail_wake = push_batch_locked();
         }
+        wake_readers(tail_wake);
         for (;;) {
-            uint64_t seen;
-            {
-                std::lock_guard<std::mutex> lk(done_mu_);
-                seen = done_;
-            }
+            const uint64_t seen = done_.load(std::memory_order_acquire);
             bool busy = false;
             for (int s : mine) busy = busy || slots_[(size_t) s].left.load(std::memory_order_acquire) > 0;
             if (!busy) break;
-            std::unique_lock<std::mutex> lk(done_mu_);
-            done_cv_.wait_for(lk, std::chrono::milliseconds(5), [&] { return done_ != seen; });
+            wait_done(seen, 5);
         }
         std::lock_guard<std::mutex> lk(mu_);
         size_t n = 0;
@@ -676,6 +862,7 @@ public:
         if (sp.guess) {
             counts_.guess_used.fetch_add(1, std::memory_order_relaxed);
             sp.guess = false;
+            --classes_[(size_t) sp.cls].n_guess;
         } else {
             counts_.hits.fetch_add(1, std::memory_order_relaxed);
         }
@@ -805,7 +992,10 @@ private:
         size_t slot_bytes = 0;
         size_t chunk_slots = 32;
         size_t first = 0, nmax = 0, nalloc = 0;
-        size_t total_exps = 0;
+        size_t total_exps = 0, non_res_exps = 0;
+        size_t pin_cap = 0, pinned_bytes = 0, n_guess = 0;
+        float pin_prio = 0.0f;
+        bool has_pin_prio = false;
         std::vector<Chunk> chunks;
         std::vector<int> free;
         int head = -1, tail = -1;
@@ -828,6 +1018,35 @@ private:
         bool guess = false;
     };
 
+    static void cpu_pause() {
+#if defined(_MSC_VER)
+        _mm_pause();
+#elif defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#elif defined(__powerpc64__) || defined(__ppc64__) || defined(__PPC64__)
+        __asm__ __volatile__("or 27,27,27" ::: "memory");
+#endif
+    }
+    bool can_pin_chunk(const SClass& sc, size_t bytes) const {
+        if (!pin_ok_ || !cfg_.map_chunk) return false;
+        if (cfg_.pin_budget != 0 && pinned_bytes_.load(std::memory_order_relaxed) + bytes > cfg_.pin_budget) return false;
+        if (pin_prio_on_ && sc.pinned_bytes + bytes > sc.pin_cap) return false;
+        return true;
+    }
+    void wake_readers(size_t n) {
+        if (n == 0) return;
+        if (n >= th_.size()) q_cv_.notify_all();
+        else for (size_t i = 0; i < n; ++i) q_cv_.notify_one();
+    }
+    void wait_done(uint64_t seen, int ms) {
+        done_waiters_.fetch_add(1, std::memory_order_seq_cst);
+        {
+            std::unique_lock<std::mutex> lk(done_mu_);
+            done_cv_.wait_for(lk, std::chrono::milliseconds(ms),
+                              [&] { return done_.load(std::memory_order_seq_cst) != seen; });
+        }
+        done_waiters_.fetch_sub(1, std::memory_order_release);
+    }
     void link_back(int s) {
         Slot& sp = slots_[(size_t) s];
         SClass& sc = classes_[(size_t) sp.cls];
@@ -868,7 +1087,10 @@ private:
         unlink(s);
         sp.layer = sp.e = -1;
         sp.pin = 0;
-        sp.guess = false;
+        if (sp.guess) {
+            --classes_[(size_t) sp.cls].n_guess;
+            sp.guess = false;
+        }
         sp.state = kFree;
         classes_[(size_t) sp.cls].free.push_back(s);
     }
@@ -883,30 +1105,33 @@ private:
         counts_.failed.fetch_add(1, std::memory_order_relaxed);
         drop(s);
     }
-    // a guess's queued reads now demand reads (mu_ held)
-    void promote(int s) {
-        {
-            std::lock_guard<std::mutex> qk(q_mu_);
-            for (auto it = guess_q_.begin(); it != guess_q_.end();) {
-                if (it->slot == s) {
-                    Job j = *it;
-                    j.guess = false;
-                    demand_q_.push_back(j);
-                    it = guess_q_.erase(it);
-                } else {
-                    ++it;
-                }
+    // a guess's queued reads now demand reads (mu_ held); returns how many jobs moved (caller wakes readers)
+    size_t promote(int s) {
+        size_t moved = 0;
+        std::lock_guard<std::mutex> qk(q_mu_);
+        for (auto it = guess_q_.begin(); it != guess_q_.end();) {
+            if (it->slot == s) {
+                Job j = *it;
+                j.guess = false;
+                demand_q_.push_back(j);
+                it = guess_q_.erase(it);
+                ++moved;
+            } else {
+                ++it;
             }
         }
-        q_cv_.notify_all();
+        return moved;
     }
-    // slot s takes (layer, e): its three reads queued (mu_ held).  front: first in the policy's order (preload)
-    void fill(int s, int layer, int e, bool guess, int pin, bool front) {
+    // slot s takes (layer, e): its three reads appended to `batch` (or queued directly when null) (mu_ held).
+    // front: first in the policy's order (preload / safe guesses)
+    void fill(int s, int layer, int e, bool guess, int pin, bool front, std::vector<Job>* batch = nullptr) {
         Slot& sp = slots_[(size_t) s];
+        SClass& sc = classes_[(size_t) sp.cls];
         sp.layer = layer;
         sp.e = e;
         sp.pin = pin;
         sp.guess = guess;
+        if (guess) ++sc.n_guess;
         sp.state = kLoading;
         sp.bad.store(false, std::memory_order_relaxed);
         sp.left.store(3, std::memory_order_release);
@@ -914,24 +1139,29 @@ private:
         if (front) link_front(s);
         else link_back(s);
         const Geo& g = geo_[(size_t) layer];
-        const SClass& sc = classes_[(size_t) sp.cls];
-        {
-            std::lock_guard<std::mutex> qk(q_mu_);
-            for (int r = 0; r < 3; ++r) {
-                Job j;
-                j.slot = s;
-                j.layer = layer;
-                j.e = e;
-                j.r = r;
-                j.file = g.file[r];
-                j.off = g.off[r] + (uint64_t) e * g.stride[r];
-                j.len = g.bytes[r];
-                j.dst = sp.base + sc.tr[r];
-                j.guess = guess;
-                (guess ? guess_q_ : demand_q_).push_back(j);
+        auto make_job = [&](int r) {
+            Job j;
+            j.slot = s;
+            j.layer = layer;
+            j.e = e;
+            j.r = r;
+            j.file = g.file[r];
+            j.off = g.off[r] + (uint64_t) e * g.stride[r];
+            j.len = g.bytes[r];
+            j.dst = sp.base + sc.tr[r];
+            j.guess = guess;
+            return j;
+        };
+        if (batch != nullptr) {
+            for (int r = 0; r < 3; ++r) batch->push_back(make_job(r));
+        } else {
+            {
+                std::lock_guard<std::mutex> qk(q_mu_);
+                std::deque<Job>& q = guess ? guess_q_ : demand_q_;
+                for (int r = 0; r < 3; ++r) q.push_back(make_job(r));
             }
+            wake_readers(3);
         }
-        q_cv_.notify_all();
         counts_.bytes.fetch_add((int64_t) (g.bytes[0] + g.bytes[1] + g.bytes[2]), std::memory_order_relaxed);
     }
     // a chunk more for class k, while the budget and the free RAM allow (mu_ held)
@@ -951,11 +1181,11 @@ private:
             return false;
         }
         uint8_t* dp = nullptr;
-        if (pin_ok_ && cfg_.map_chunk &&
-            (cfg_.pin_budget == 0 || pinned_bytes_.load(std::memory_order_relaxed) + bytes <= cfg_.pin_budget)) {
+        if (can_pin_chunk(sc, bytes)) {
             if (!runtime_mode_) {
                 dp = cfg_.map_chunk(p, bytes);
                 if (dp != nullptr) {
+                    sc.pinned_bytes += bytes;
                     pinned_bytes_.fetch_add(bytes, std::memory_order_relaxed);
                 } else {
                     pin_ok_ = false;
@@ -976,9 +1206,13 @@ private:
         nalloc_ += n;
         return true;
     }
+    // protect unpinned ready guesses for the current layer (not yet pinned by begin()) and the layer being prefetched
+    static bool is_live_guess(const Slot& sp, int for_layer) {
+        return for_layer >= 0 && sp.guess && (sp.layer == for_layer || (for_layer > 0 && sp.layer == for_layer - 1));
+    }
     // the slot to give up in class k: the oldest unpinned read one (lru), or of those the lowest heat (lfu).
     // -1: none - or a landed read failed on the way and freed its slot (mu_ held)
-    int victim(int k) {
+    int victim(int k, int for_layer = -1) {
         SClass& sc = classes_[(size_t) k];
         int best = -1;
         float bh = 0.0f;
@@ -989,7 +1223,7 @@ private:
                 settle(s);
                 if (!sc.free.empty()) return -1;
             }
-            if (sp.state == kReady && sp.pin == 0) {
+            if (sp.state == kReady && sp.pin == 0 && !is_live_guess(sp, for_layer)) {
                 if (cfg_.policy == kLru) return s;
                 const float h = heat_[(size_t) sp.layer][(size_t) sp.e];
                 if (best < 0 || h < bh) {
@@ -1001,6 +1235,25 @@ private:
             s = nx;
         }
         return best;
+    }
+    // oldest unpinned ready slot holding an unused stale guess or zero-heat expert (mu_ held); -1: none (or a failed
+    // read freed a slot).  Skips live guesses for `for_layer` and `for_layer - 1` so lookahead cannot self-evict.
+    int victim_cold(int k, int for_layer) {
+        SClass& sc = classes_[(size_t) k];
+        const bool zero_min = cfg_.decay >= 0.0f;
+        for (int s = sc.head; s >= 0;) {
+            Slot& sp = slots_[(size_t) s];
+            const int nx = sp.next;
+            if (sp.state == kLoading) {
+                settle(s);
+                if (!sc.free.empty()) return -1;
+            }
+            if (sp.state == kReady && sp.pin == 0 && !is_live_guess(sp, for_layer) &&
+                (sp.guess || (zero_min && heat_[(size_t) sp.layer][(size_t) sp.e] == 0.0f)))
+                return s;
+            s = nx;
+        }
+        return -1;
     }
     // a slot for a new expert of class k: a free one, a new chunk's, or (evict) one given up (mu_ held); -1: none
     int take_slot(int k, bool evict) {
@@ -1065,6 +1318,7 @@ private:
                 slots_[sid].dev_base = nullptr;
             }
             if (ch.dev_ptr != nullptr && cfg_.unmap_chunk) {
+                sc.pinned_bytes = sc.pinned_bytes >= ch.bytes ? sc.pinned_bytes - ch.bytes : 0;
                 pinned_bytes_.fetch_sub(ch.bytes, std::memory_order_relaxed);
                 if (runtime_mode_) {
                     retired_pinned_.push_back(ch);
@@ -1085,11 +1339,11 @@ private:
         return done;
     }
     void landed() {
-        {
+        done_.fetch_add(1, std::memory_order_seq_cst);
+        if (done_waiters_.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> lk(done_mu_);
-            ++done_;
+            done_cv_.notify_all();
         }
-        done_cv_.notify_all();
     }
     // one matrix into its region at aligned = (off % kAlign) & ~(kMatAlign - 1): unbuffered reads the page-aligned span
     // into dst and shifts down in place only when raw_lead != aligned (0 overhead for already-aligned packs), else
@@ -1160,8 +1414,7 @@ private:
             const bool ok = read(j, own, tried);
             Slot& sp = slots_[(size_t) j.slot];
             if (!ok) sp.bad.store(true, std::memory_order_release);
-            sp.left.fetch_sub(1, std::memory_order_acq_rel);
-            landed();
+            if (sp.left.fetch_sub(1, std::memory_order_acq_rel) == 1) landed();
         }
         for (os::fd_t f : own) os::close_fd(f);
     }
@@ -1172,6 +1425,7 @@ private:
     size_t tr_[3] = {0, 0, 0};   // max layout (legacy)
     size_t slot_bytes_ = 0, budget_bytes_ = 0, max_chunk_bytes_ = 0, nmax_ = 0, nalloc_ = 0, chunk_slots_ = 1;
     std::vector<SClass> classes_;
+    std::vector<size_t> pin_order_;
     std::vector<int> cls_of_;
     std::unique_ptr<Slot[]> slots_;
     std::vector<std::vector<int>> where_;   // [layer][e]: its slot, -1
@@ -1179,6 +1433,7 @@ private:
     std::vector<uint64_t> asks_;
     bool grow_ok_ = true;
     bool pin_ok_ = true;
+    bool pin_prio_on_ = false;
     bool runtime_mode_ = false;
     uint8_t* pinning_ptr_ = nullptr;
     std::vector<Chunk> retired_pinned_;
@@ -1192,7 +1447,8 @@ private:
     bool quit_ = false;
     std::mutex done_mu_;
     std::condition_variable done_cv_;
-    uint64_t done_ = 0;
+    std::atomic<uint64_t> done_{0};
+    std::atomic<int> done_waiters_{0};
     std::unique_ptr<std::atomic<bool>[]> no_direct_;   // [file]: unbuffered reads fail there
     std::atomic<uint32_t> reopen_gen_{0};
     size_t reopen_ack_ = 0;

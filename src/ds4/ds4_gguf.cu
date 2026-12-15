@@ -1998,20 +1998,27 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
         const x3::MvJob& q = jobs[i];
         const x3::Mat& m = *q.m;
         if (m.fmt == kFmtGG) {   // the activations rounded to int8 (job i's rows of the scratch), then ds4_iq's GEMV
-            Scratch* sc = scratch(s);
-            if (sc == nullptr || m.raw == nullptr || q.xf == nullptr || q.y == nullptr || q.ncol < 1 ||
-                q.ncol > x3::kMaxMvCols || m.k > kMaxQK || type_row_bytes(m.gg_type, m.k) == 0) {
+            const bool use_pre = pre != nullptr && pre->q != nullptr && pre->d != nullptr && q.xf == pre->x &&
+                                 m.k == pre->k && q.ncol == pre->rows && (q.ncol == 1 || q.xf_cs == (size_t) m.k);
+            Scratch* sc = use_pre ? nullptr : scratch(s);
+            if ((!use_pre && (sc == nullptr || m.k > kMaxQK)) || m.raw == nullptr || q.xf == nullptr ||
+                q.y == nullptr || q.ncol < 1 || q.ncol > x3::kMaxMvCols || type_row_bytes(m.gg_type, m.k) == 0) {
                 std::fprintf(stderr, "ds4 gguf mv: job %d unsupported (type %s k %d n %d)\n", i, type_name(m.gg_type), m.k,
                              m.n);
                 g_errors.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
-            const size_t at = (size_t) i * x3::kMaxMvCols * kMaxQK;
             // (per 32: a dense matrix - the CPU lane computes only experts, so Q8_K's rounding, a scale per 256, would only
             //  lose precision here)
             iq::MvJob& b = IJ[nij++];
-            QR.add(q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, q.ncol, m.k, sc->mq + at, sc->md + at / 32, b.xq, b.xd,
-                   s);
+            if (use_pre) {
+                b.xq = pre->q;   // (DS4_HC_FUSE / DS4_DECODE_TRIM: x already rounded with q8_quant_block's bits)
+                b.xd = pre->d;
+            } else {
+                const size_t at = (size_t) i * x3::kMaxMvCols * kMaxQK;
+                QR.add(q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, q.ncol, m.k, sc->mq + at, sc->md + at / 32, b.xq, b.xd,
+                       s);
+            }
             b.w = (const uint8_t*) m.raw;
             b.ld = row_stride(m);
             b.type = m.gg_type;

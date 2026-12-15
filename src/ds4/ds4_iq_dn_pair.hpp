@@ -9,10 +9,22 @@ inline bool parse_dn_pair_env(const char* env) {
     return env != nullptr && env[0] != '\0' && env[0] != '0';
 }
 
+// Tri-state parser for MAYA_IQ_DN_PAIR: -1 unset/empty (type default), 0 forced off, 1 forced on.
+inline int parse_dn_pair_env_mode(const char* env) {
+    if (env == nullptr || env[0] == '\0') return -1;
+    return env[0] == '0' ? 0 : 1;
+}
+
 // Compile-time type/NE eligibility for down_kernel PAIR (RW=4, LPR=8):
 // IQ3_XXS NE=2..8 and IQ3_S NE=8 (IQ3_XXS NE=1 loses on small G wave granularity; IQ3_S NE=4..6 spills registers).
 constexpr bool dn_pair_type_ok(int type, int ne, int iq3_xxs, int iq3_s) {
     return (type == iq3_xxs && ne > 1 && ne <= 8) || (type == iq3_s && ne == 8);
+}
+
+// Compile-time type/NE eligibility for down_kernel PAIR (RW=4, LPR=8) on IQ1_S / IQ2_* (bit-exact to RW=2;
+// default-on unless MAYA_IQ_DN_PAIR=0, matching IQ3_XXS's NE=2..8 gate).
+constexpr bool dn_pair_iq2_type_ok(int type, int ne, int iq2_xxs, int iq2_xs, int iq2_s, int iq1_s) {
+    return (type == iq2_xxs || type == iq2_xs || type == iq2_s || type == iq1_s) && ne > 1 && ne <= 8;
 }
 
 // Runtime shape guard: PAIR eliminates RW=2's 8-lane tail idle cycle only when n_ff's 32-value sub-blocks

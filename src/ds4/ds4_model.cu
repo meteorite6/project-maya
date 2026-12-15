@@ -2071,10 +2071,13 @@ struct Model::Impl {
     // demotes the oldest noted ranges to the standby list (os::unlock_range): a clean file page stays resident and
     // soft-faults back unchanged, it only counts as available again.  MAYA_DS4_INPLACE_TRIM_GB is the working-set room
     // the in-place pages may hold above the load's own (default 6 on Windows; 0 disables); TRIM_MS the pass interval.
-    const float ip_trim_gb = [] {
+    const bool ip_trim_set = std::getenv("MAYA_DS4_INPLACE_TRIM_GB") != nullptr ||
+                             std::getenv("DS4_INPLACE_TRIM_GB") != nullptr;
+    float ip_trim_gb = [] {
 #if defined(_WIN32)
         // (a config's env arrives renamed by tools/maya_names.py env_in: read both names, MAYA_ first, as lookup does)
         const char* v = std::getenv("MAYA_DS4_INPLACE_TRIM_GB");
+        if (v == nullptr) v = std::getenv("DS4_INPLACE_TRIM_GB");
         return v != nullptr ? (float) std::atof(v) : 6.0f;
 #else
         return 0.0f;
@@ -2149,6 +2152,7 @@ struct Model::Impl {
     // Null: off - the page cache, as before.  (Declared before ln_pool: the PCIe lane's readers copy out of it)
     std::unique_ptr<ExpertStore> store;
     bool store_split = true, store_put = true, store_ahead = false, store_flow = true;
+    int store_ahead_rank = 3;
     // an expert the CPU lane would read from the files that the store covers
     // (not one held out of VRAM between a prompt's parts: it goes back)
     bool store_reads(const Layer& l, int e) const {
@@ -2507,6 +2511,7 @@ struct Model::Impl {
     uint8_t* lc_arena = nullptr;
     size_t lc_stride = 0;
     int lc_n = 0, lc_used = 0, lc_hand = 0;
+    bool lc_tried = false;
     uint64_t lc_gen = 0;
     std::vector<std::pair<int, int>> lc_owner;
     std::vector<uint64_t> lc_stamp;
@@ -2544,6 +2549,23 @@ struct Model::Impl {
     bool check_swaps = std::getenv("DS4_CHECK_SWAPS") != nullptr;
     std::vector<float> host_logits;
     std::vector<void*> host_allocs;
+    std::vector<size_t> host_alloc_bytes;
+    size_t host_pinned_bytes = 0;
+    void host_alloc_add(void* p, size_t b) {
+        host_allocs.push_back(p);
+        host_alloc_bytes.push_back(b);
+        host_pinned_bytes += b;
+    }
+    void host_alloc_del(void* p) {
+        auto it = std::find(host_allocs.begin(), host_allocs.end(), p);
+        if (it == host_allocs.end()) return;
+        const size_t idx = (size_t) (it - host_allocs.begin());
+        if (idx < host_alloc_bytes.size()) {
+            host_pinned_bytes = host_pinned_bytes >= host_alloc_bytes[idx] ? host_pinned_bytes - host_alloc_bytes[idx] : 0;
+            host_alloc_bytes.erase(host_alloc_bytes.begin() + (ptrdiff_t) idx);
+        }
+        host_allocs.erase(it);
+    }
     std::FILE* dump_h = std::getenv("DS4_DUMP_H") ? std::fopen(std::getenv("DS4_DUMP_H"), "wb") : nullptr;
     // DS4_DUMP_L: (threads) every layer's residual streams as records [layer, p0, T, T x hc x dim floats], window or
     // chunk path (tests: where the two part)
@@ -2726,8 +2748,11 @@ struct Model::Impl {
                 const int stages = chunk_sample ? 8 : 12;   // (12: 0-5 the six, 8-10 the attention's detail)
                 for (int i = 0; i < stages; ++i) total[i] += sample_ms[i];
                 if (!chunk_sample) {
-                    for (int dv = 0; dv < 2; ++dv)
+                    for (int dv = 0; dv < 2; ++dv) {
                         for (int i = 0; i < 6; ++i) st.prof_dev_ms[dv][i] += dev_ms[dv][i];
+                        // Match st.prof_ms's full attention total (stages 1 + 8 + 9 + 10) on per-GPU lines.
+                        st.prof_dev_ms[dv][1] += dev_ms[dv][8] + dev_ms[dv][9] + dev_ms[dv][10];
+                    }
                     st.prof_rows += prof_T;
                     ++st.prof_tokens;
                 }
@@ -3037,7 +3062,7 @@ struct Model::Impl {
             return false;
         }
         std::memset(v, 0, n * sizeof(T) + 64);
-        host_allocs.push_back(v);
+        host_alloc_add(v, n * sizeof(T) + 64);
         p = (T*) v;
         return true;
     }
@@ -3205,8 +3230,7 @@ struct Model::Impl {
                     for (void** f : {(void**) &a->data, (void**) &a->flags, (void**) &a->sums, (void**) &a->bflags,
                                      (void**) &a->pflags})
                         if (*f == old) *f = v;
-            auto it = std::find(host_allocs.begin(), host_allocs.end(), old);
-            if (it != host_allocs.end()) host_allocs.erase(it);
+            host_alloc_del(old);
             cudaFreeHost(old);
             moved += b.bytes;
         }
@@ -3228,7 +3252,7 @@ struct Model::Impl {
             err = "cudaHostAlloc " + std::to_string((n * sizeof(T)) >> 20) + " MiB failed";
             return false;
         }
-        host_allocs.push_back(v);
+        host_alloc_add(v, n * sizeof(T) + 64);
         p = (T*) v;
         return true;
     }
@@ -5552,6 +5576,7 @@ struct Model::Impl {
         if (!file_experts) if (const char* v = std::getenv("DS4_COPY_NUMA"))
             NH = std::max(1, std::min(kMaxNH, std::atoi(v)));
         if (NH > 1 && (g.ff % 128 != 0 || (g.dim / NH) % 128 != 0)) NH = 1;
+        if (pk.gguf) gg::iq_cpu_row_hint(g.dim);
         if (!pk.gguf) make_pools();   // (a GGUF's after its experts: copy_experts decides NH)
         for (const Layer& l : L) lane_nm = std::max(lane_nm, l.nm);   // (a group's members: an expert's parts)
         {
@@ -5818,14 +5843,14 @@ struct Model::Impl {
                     err = "host-mapped memory for the decode path's requests";
                     return false;
                 }
-                host_allocs.push_back(m);
+                host_alloc_add(m, sizeof(Req) * kRing);
                 reqs = (Req*) m;
             }
             if (cudaHostAlloc(&m, sizeof(Resp) * kRing, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                 err = "host-mapped memory for the decode path's answers";
                 return false;
             }
-            host_allocs.push_back(m);
+            host_alloc_add(m, sizeof(Resp) * kRing);
             resps = (Resp*) m;
             lane_par = pk.gguf && gg::lane_parity();
             if (lane_par) {
@@ -5834,7 +5859,7 @@ struct Model::Impl {
                     err = "host-mapped memory for the CPU lane's picks (MAYA_DS4_LANE_PARITY=1; unset turns it off)";
                     return false;
                 }
-                host_allocs.push_back(m);
+                host_alloc_add(m, bytes);
                 lane_picks = (float*) m;
                 std::fprintf(stderr, "ds4: lane parity: the CPU lane's low-bit experts in the device's arithmetic (%s rows, "
                                      "%.0f MB of picks%s; MAYA_DS4_LANE_PARITY)\n",
@@ -5874,6 +5899,9 @@ struct Model::Impl {
             });
             if (ahead_mode > 0) pf_th = std::thread([this] { prefetch_loop(); });
 #if defined(_WIN32)
+            // Beside the RAM store, only un-covered mapped files (e.g. DSpark MTP) grow the process WS; cap the
+            // default 6 GiB trim ceiling to 1 GiB so cold mapped pages demote to standby without eroding RAM headroom.
+            if (store && !ip_trim_set && ip_trim_gb > 1.0f) ip_trim_gb = 1.0f;
             if (file_experts && ip_trim_gb > 0) {   // (the in-place pages' working-set trimmer - see its note by ip_ring)
                 ip_base_ws = os::working_set_bytes();
                 ip_on.store(true, std::memory_order_relaxed);
@@ -6383,6 +6411,11 @@ struct Model::Impl {
             while (host_allocs.size() > h0) {
                 cudaFreeHost(host_allocs.back());
                 host_allocs.pop_back();
+                if (!host_alloc_bytes.empty()) {
+                    host_pinned_bytes = host_pinned_bytes >= host_alloc_bytes.back()
+                                            ? host_pinned_bytes - host_alloc_bytes.back() : 0;
+                    host_alloc_bytes.pop_back();
+                }
             }
             (void) cudaGetLastError();
             chunks.clear();
@@ -10173,22 +10206,43 @@ struct Model::Impl {
         const double req = store_request();
         const uint64_t avail_now = ram_room();
         const os::Commit com = os::commit();
-        // Estimate pinned host RAM allocated AFTER store_open() (lent_ram_init + chunk stage/pre_stage) so the store
-        // leaves genuine headroom and never drives Windows into working-set trimming / pagefile thrashing.
+        // Estimate pinned host RAM allocated AFTER init_store() (lent_ram_init, chunk stage/pre_stage, rf_stage,
+        // ln_host/ln_pull, sw_bufs, reqs/resps, lane_picks) so RAM/PIN guards leave genuine headroom.
         uint64_t post_pin_bytes = 0;
-        if (devs.size() == 1) {
-            const char* lv = std::getenv("DS4_LENT_RAM_GB");
-            const double lent_gb = lv != nullptr ? std::max(0.0, std::atof(lv)) : 3.8;
-            size_t max_blob = 0;
-            for (const Layer& l : L)
-                if (!l.mtp && l.lay.fmt == gg::kFmtMXFP4) max_blob = std::max(max_blob, l.blob);
+        size_t max_blob = 0, max_blob_all = 0;
+        for (const Layer& l : L) {
+            max_blob_all = std::max(max_blob_all, l.blob);
+            if (!l.mtp && l.lay.fmt == gg::kFmtMXFP4) max_blob = std::max(max_blob, l.blob);
+        }
+        const bool borrow_ok = has_lent_borrow();
+        if (borrow_ok && !lent_ram_lazy())
+            post_pin_bytes += (uint64_t) (lent_ram_req_gb(avail_now) * 1073741824.0);
+        if (chunk > 0) {
             const size_t stride_est = max_blob > 0 ? ((max_blob + 16383) & ~(size_t) 4095) : (size_t) (9ULL << 20);
             const char* sm = std::getenv("DS4_STAGE_SLOTS");
             const char* pm = std::getenv("DS4_PRE_SLOTS");
             const int s_est = sm != nullptr ? std::max(4, std::atoi(sm)) : 64;
-            const int p_est = pm != nullptr ? std::max(0, std::atoi(pm)) : 128;
-            post_pin_bytes = (uint64_t) (lent_gb * 1e9) + (uint64_t) (s_est + p_est) * (uint64_t) stride_est;
+            const int p_est = (devs.size() == 1) ? (pm != nullptr ? std::max(0, std::atoi(pm)) : 128) : 0;
+            post_pin_bytes += ((uint64_t) devs.size() * (uint64_t) s_est + (uint64_t) p_est) * (uint64_t) stride_est;
+            if (borrow_ok && devs.size() == 1 && max_blob_all > 0)
+                post_pin_bytes += (uint64_t) 8 * (uint64_t) max_blob_all;   // lazy borrow_end rf_stage (up to 8 slots)
         }
+        bool has_lane = false;
+        for (const LaneDev& ld : ln_dev) has_lane = has_lane || ld.vram != nullptr;
+        if (has_lane && ln_stride > 0) {
+            post_pin_bytes += (uint64_t) (ln_win ? pcie::kSlots : kPicks) * (uint64_t) ln_stride + 64;
+            post_pin_bytes += (uint64_t) (kRing + 1) * sizeof(pcie::Pull) + 128;
+        }
+        if (o.expert_cache && max_blob_all > 0) {
+            const int sw_nt = std::max(1, std::min(c_inflight, std::getenv("DS4_CACHE_THREADS")
+                                                                   ? std::atoi(std::getenv("DS4_CACHE_THREADS"))
+                                                                   : (devs.size() > 1 ? 4 : 1)));
+            post_pin_bytes += (uint64_t) sw_nt * 3 * (uint64_t) (max_blob_all + 64);
+        }
+        post_pin_bytes += (uint64_t) kRing * (uint64_t) ((rh_lead ? (size_t) 0 : sizeof(Req)) + sizeof(Resp));
+        if (pk.gguf && gg::lane_parity())
+            post_pin_bytes += (uint64_t) kRing * (uint64_t) std::max(1, lane_nm) * kWin * kPicks *
+                              (uint64_t) g.dim * sizeof(float);
         const double headroom_gb = std::max(0.0, store_env("DS4_RAM_HEADROOM_GB", 8.0));
         const uint64_t headroom_b = (uint64_t) (headroom_gb * 1e9);
         uint64_t bytes = 0;
@@ -10242,15 +10296,15 @@ struct Model::Impl {
             const char* pin_env = std::getenv("DS4_STORE_PIN_GB");
             double pin_cap = pin_env != nullptr ? std::max(0.0, std::atof(pin_env)) : (double) c.budget / 1e9;
 #if defined(_WIN32)
-            // Adaptive Windows WDDM pin guard: total CUDA-pinned host RAM (store_pin + lent + stage/pre_stage)
+            // Adaptive Windows WDDM pin guard: total CUDA-pinned host RAM (pre-store + store_pin + post-store)
             // stays below 75% of total physical RAM (~77 GB on 96 GiB) AND leaves DS4_PIN_HEADROOM_GB
-            // (default 10 GB) below live available physical RAM so 100% of RAM store can be pinned when
-            // free RAM is healthy while still preventing WDDM DMA/TLB cliffs under memory pressure.
+            // (default 10 GB) below live available physical RAM (which already reflects pre-store allocations).
             const double pin_hr_gb = std::max(0.0, store_env("DS4_PIN_HEADROOM_GB", 10.0));
+            const double pre_gb = (double) host_pinned_bytes / 1e9;
             const double post_gb = (double) post_pin_bytes / 1e9;
             double safe_pin = pin_cap;
             if (com.ram != ~uint64_t{0} && com.ram > 0) {
-                const double total_cap = std::max(0.0, 0.75 * ((double) com.ram / 1e9) - post_gb);
+                const double total_cap = std::max(0.0, 0.75 * ((double) com.ram / 1e9) - pre_gb - post_gb);
                 safe_pin = std::min(safe_pin, total_cap);
             }
             if (avail_now != ~uint64_t{0} && pin_hr_gb > 0.0) {
@@ -10259,10 +10313,10 @@ struct Model::Impl {
             }
             if (safe_pin + 0.5 < pin_cap) {
                 std::fprintf(stderr,
-                             "ds4: PIN guard: avail %.1f GB / total %.1f GB (post-pin %.1f GB, pin-headroom %.1f GB) -> "
-                             "adaptive pin %.1f GB (cap %.1f GB)\n",
+                             "ds4: PIN guard: avail %.1f GB / total %.1f GB (pre-pin %.1f GB, post-pin %.1f GB, "
+                             "pin-headroom %.1f GB) -> adaptive pin %.1f GB (cap %.1f GB)\n",
                              avail_now == ~uint64_t{0} ? 0.0 : avail_now / 1e9,
-                             com.ram == ~uint64_t{0} ? 0.0 : com.ram / 1e9, post_gb, pin_hr_gb, safe_pin, pin_cap);
+                             com.ram == ~uint64_t{0} ? 0.0 : com.ram / 1e9, pre_gb, post_gb, pin_hr_gb, safe_pin, pin_cap);
             }
             pin_cap = safe_pin;
 #endif
@@ -10289,6 +10343,38 @@ struct Model::Impl {
                 };
             }
         }
+        const bool store_weighted = store_env("DS4_STORE_WEIGHTED", 1.0) != 0;
+        bool has_weights = false;
+        std::vector<double> geo_sb((size_t) g.nl, 1.0);
+        c.layer_resident.assign((size_t) g.nl, 0);
+        if (store_weighted && !prof.empty()) c.expert_weight.assign((size_t) g.nl, {});
+        for (const Layer& l : L) {
+            if (l.mtp || l.il < 0 || l.il >= g.nl || geo[(size_t) l.il].n_exp == 0) continue;
+            geo_sb[(size_t) l.il] = (double) std::max<size_t>(1, ExpertStore::layer_slot_bytes(geo[(size_t) l.il]));
+            int res = 0;
+            double sum = 0.0;
+            const uint32_t* p = !prof.empty() ? prof.data() + (size_t) l.il * g.n_exp : nullptr;
+            for (int e = 0; e < l.n_exp; ++e) {
+                if (!file_read(l, e)) ++res;
+                if (p != nullptr) sum += (double) p[e];
+            }
+            c.layer_resident[(size_t) l.il] = res;
+            if (!c.expert_weight.empty() && p != nullptr && sum > 0.0) {
+                auto& ew = c.expert_weight[(size_t) l.il];
+                ew.assign((size_t) l.n_exp, 0.0f);
+                for (int e = 0; e < l.n_exp; ++e)
+                    if (file_read(l, e) && p[e] > 0) {
+                        ew[(size_t) e] = (float) ((double) p[e] / sum);
+                        has_weights = true;
+                    }
+            }
+        }
+        if (!has_weights) c.expert_weight.clear();
+        c.pin_large_first = store_env("DS4_STORE_PIN_LARGE", 1.0) != 0;
+        if (ds4_env("DS4_STORE_WAIT_SPIN_US") != nullptr)
+            c.wait_spin_us = std::max(0, (int) store_env("DS4_STORE_WAIT_SPIN_US", 150.0));
+        c.guess_reserve = (size_t) std::max(0.0, store_env("DS4_STORE_GUESS_RESERVE", 0.0));
+        c.guess_max_queued = (size_t) std::max(0.0, store_env("DS4_STORE_GUESS_MAX_Q", 16.0));
         ExpertStore::Files f;
         bool direct = c.unbuffered;
         for (size_t i = 0; i < pk.files.size(); ++i) {
@@ -10304,18 +10390,29 @@ struct Model::Impl {
         store_split = store_env("DS4_STORE_SPLIT", 1.0) != 0;
         store_put = store_env("DS4_STORE_PUT", 1.0) != 0;
         store_ahead = store_env("DS4_STORE_AHEAD", 0.0) != 0;
+        store_ahead_rank = std::max(0, std::min(kAhead1, (int) store_env("DS4_STORE_AHEAD_RANK", 3.0)));
         store_flow = store_env("DS4_STORE_FLOW", 1.0) != 0;
         const double avg_sb = store->slots_max() > 0 ? (double) store->budget_bytes() / (double) store->slots_max() : 0.0;
         std::fprintf(stderr, "ds4: RAM store (--ssd-cache): up to %zu experts across %zu size classes (avg %.1f MB, %.1f GB; "
-                             "the CPU lane reads %zu in place), %s, %d readers, %s; below %.1f GB of free RAM it gives RAM back\n",
+                             "the CPU lane reads %zu in place), %s, %d readers, %s%s; below %.1f GB of free RAM it gives RAM back\n",
                      store->slots_max(), store->num_classes(), avg_sb / 1e6, store->budget_bytes() / 1e9, lane,
                      c.policy == ExpertStore::kLfu ? "lfu" : "lru", c.readers,
                      direct ? "reads past the page cache" : "reads through the page cache (no unbuffered handle)",
-                     c.floor / 1e9);
+                     has_weights ? ", weighted share/byte" : "", c.floor / 1e9);
         if (store_env("DS4_STORE_PRELOAD", 1.0) != 0) {
             std::vector<std::pair<int, int>> list;
             for (const auto& x : hot)
                 if (store->covers(x.first)) list.push_back(x);
+            // Drop DS4_COPY_FAIR round-robin skew when weighted class budgeting is active (unless explicitly set).
+            if (has_weights && std::getenv("DS4_COPY_FAIR") == nullptr) {
+                auto score = [&](const std::pair<int, int>& x) -> double {
+                    if ((size_t) x.first >= c.expert_weight.size()) return 0.0;
+                    const auto& ew = c.expert_weight[(size_t) x.first];
+                    return (size_t) x.second < ew.size() ? (double) ew[(size_t) x.second] / geo_sb[(size_t) x.first] : 0.0;
+                };
+                std::stable_sort(list.begin(), list.end(),
+                                 [&](const std::pair<int, int>& a, const std::pair<int, int>& b) { return score(a) > score(b); });
+            }
             const size_t n_hot = list.size();
             if (spare) {   // (the VRAM experts, the profile's least counted first)
                 std::vector<std::pair<uint32_t, std::pair<int, int>>> v;
@@ -10349,7 +10446,7 @@ struct Model::Impl {
     }
     // between requests (begin_request): the store's deferred pins and unpins, with every device's stream drained
     void store_drain() {
-        if (ln_no_done.load(std::memory_order_relaxed)) lane_drain_deferred();
+        if (ln_no_done.load(std::memory_order_acquire)) lane_drain_deferred();
         if (!store || !store->gpu_work_pending()) return;
         int cur = 0;
         if (cudaGetDevice(&cur) != cudaSuccess) (void) cudaGetLastError();
@@ -13533,6 +13630,16 @@ struct Model::Impl {
         //  tickets' - DS4_LANE_XQ, below)
         int xq_tok[kWin];
         int nq = 0;
+        static const bool xq_on = [] {
+            const char* v = ds4_env("DS4_LANE_XQ");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        static const bool xq_flow = [] {
+            const char* v = std::getenv("DS4_CPU_FLOW");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        const bool xq_tickets = xq_on && xq_flow && ne <= kSlots;
+        bool did_par_q = false;
         {
             struct QaItem {
                 const float* src;
@@ -13548,10 +13655,10 @@ struct Model::Impl {
                         xq_tok[nq++] = t;
                     }
                 }
-            // (DS4_LANE_PAR_QUANT only: the XQ path has its own quantizer loop further down, and quantizing
-            //  the same rows twice would race the flow's readers - so this block stays empty unless asked)
+            // (DS4_LANE_PAR_QUANT only: skip when xq_tickets handles quantization in the flow batch, and guard
+            //  whole-block divisibility + did_par_q so rows are never quantized twice)
             const int nb = fm.gu_blk > 0 ? E / fm.gu_blk : 0;
-            if (par_q && nb > 0 && nq * nb > 1) {
+            if (par_q && !xq_tickets && fm.gu_blk > 0 && E % fm.gu_blk == 0 && nb > 0 && nq * nb > 1) {
                 for (int q = 0; q < nq; ++q)
                     qa.push_back({x + (size_t) xq_tok[q] * ldx, x_act_of(xq_tok[q])});
                 const int nqa = (int) qa.size();
@@ -13562,27 +13669,12 @@ struct Model::Impl {
                     gg::iq_cpu_quant(fm.gu_act, qa[(size_t) it].src + (size_t) b0 * fm.gu_blk, cnt * fm.gu_blk,
                                      qa[(size_t) it].dst + (size_t) b0 * fm.gu_blk_bytes);
                 });
+                did_par_q = true;
             }
         }
-        // DS4_LANE_XQ / MAYA_DS4_LANE_XQ=1 (off until measured): the rows' quantization as the flow
-        //  batch's first tickets, one a row, instead of serial on the caller's thread before the batch
-        //  starts - the lane-cycle probe read 140-195 us a layer of it at 11-13 rows, against ~20 the
-        //  same work spread over the pool.  The gate / up jobs wait their entry's rows' flags; the
-        //  same quantizer on the same bytes, bit for bit.  The steps path keeps the serial loop; so
-        //  does the flow path when the gate is off, and any row past the window (none on the decode
-        //  lane - the chunk path never comes here).
-        static const bool xq_on = [] {
-            const char* v = ds4_env("DS4_LANE_XQ");
-            return v != nullptr && std::atoi(v) != 0;
-        }();
-        static const bool xq_flow = [] {
-            const char* v = std::getenv("DS4_CPU_FLOW");
-            return v == nullptr || std::atoi(v) != 0;
-        }();
-        const bool xq_tickets = xq_on && xq_flow && ne <= kSlots;
         alignas(64) std::atomic<int> xq_flag[kWin];
         for (int t = 0; t < kWin; ++t) xq_flag[t].store(0, std::memory_order_relaxed);
-        if (!xq_tickets) {
+        if (!xq_tickets && !did_par_q) {
             for (int q = 0; q < nq; ++q) {
                 const int t = xq_tok[q];
                 gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act_of(t));
@@ -14204,7 +14296,10 @@ struct Model::Impl {
                 es[ne++] = en.e;
             }
         }
-        if (ne == 0 || n < (int) ents.size()) return cpu_experts(l, x, ents, ldx, ord);
+        if (ne == 0 || n < (int) ents.size()) {
+            if (store_ahead) store->cancel_stale(l.il);
+            return cpu_experts(l, x, ents, ldx, ord);
+        }
         ExpertStore::Hold h;
         store->begin(l.il, es, ne, h);
         if (store_ahead) store->cancel_stale(l.il);   // (the token is at this layer: its other guesses are wrong)
@@ -15305,26 +15400,34 @@ struct Model::Impl {
                 std::memset(rk, 0, 1024);
                 ahead_for[(size_t) j] = seq + (unsigned) a;
             }
-            for (int t = 0; t < T; ++t)
-                for (int i = 0; i < m; ++i) {
+            // Iterate rank-outer so higher-confidence guesses (rank 1..DS4_STORE_AHEAD_RANK) queue ahead of lower ones.
+            for (int i = 0; i < m; ++i)
+                for (int t = 0; t < T; ++t) {
                     const int e = r.ahead[t][(a - 1) * kAhead1 + i];
                     if (e < 0 || e >= n.n_exp || e >= (int) n.slot.size()) continue;
                     fl[e] |= a == 2 ? 4 : (i < n.k_exp ? 3 : 2);
                     if (a == 1 && (rk[e] == 0 || rk[e] > i + 1)) rk[e] = (uint8_t) (i + 1);
                     if ((fl[e] & 8) || !file_read(n, e)) continue;
-                    // (the RAM store's experts: never read ahead into the page cache - a guess in the store's queue
-                    //  with DS4_STORE_AHEAD=1, else nothing)
+                    // (the RAM store's experts: never read ahead into the page cache - selective rank-1..K guess
+                    //  with DS4_STORE_AHEAD=1 using kGuessEvictCold so hot LFU experts are not evicted)
                     const bool sto = store && store->covers(j);
-                    if (sto && !store_ahead) continue;
+                    if (sto) {
+                        if (!store_ahead || a > 1 || (store_ahead_rank > 0 && i >= store_ahead_rank) || (fl[e] & 32))
+                            continue;
+                        fl[e] |= 32;   // tried once per window (avoids repeat probes if already resident or queue full)
+                        if (store->guess(j, e, ExpertStore::kGuessEvictCold)) {
+                            fl[e] |= 8;
+                            if (disk_skip_auto && j < g.nl && sk_auto.on.load(std::memory_order_relaxed) && !in_ram(n, e))
+                                fl[e] |= 16;
+                            ++st.ahead_pf;
+                        }
+                        continue;
+                    }
                     fl[e] |= 8;
                     // (DISK_SKIP_AUTO while skipping: not in RAM when asked for - the lookahead's read would hide it)
                     if (disk_skip_auto && j < g.nl && sk_auto.on.load(std::memory_order_relaxed) && !in_ram(n, e))
                         fl[e] |= 16;
                     ++st.ahead_pf;
-                    if (sto) {
-                        store->guess(j, e);
-                        continue;
-                    }
                     if (views && n.lay.fmt == gg::kFmtMXFP4)
                         for (int q = 0; q < 3; ++q)
                             if (const uint8_t* p = mx_mat(n, e, q)) pf_want.push_back({p, mx_part_bytes(n, q)});
@@ -17239,7 +17342,7 @@ struct Model::Impl {
         if (ok && !helper_fail("flags") &&
             cudaHostAlloc(&m, 4096 + (size_t) kRing * kWin * D * 4, cudaHostAllocMapped | cudaHostAllocPortable) ==
                 cudaSuccess) {
-            host_allocs.push_back(m);
+            host_alloc_add(m, 4096 + (size_t) kRing * kWin * D * 4);
             std::memset(m, 0, 4096);
             helper_flags = (unsigned*) m;
             helper_res = (float*) ((uint8_t*) m + 4096);
@@ -17382,7 +17485,7 @@ struct Model::Impl {
                 void* m = nullptr;
                 ok = cudaHostAlloc(&m, t.size() * 8, cudaHostAllocPortable) == cudaSuccess;
                 if (!ok) break;
-                host_allocs.push_back(m);
+                host_alloc_add(m, t.size() * 8);
                 std::memcpy(m, t.data(), t.size() * 8);
                 l.hr_mirror = (unsigned long long*) m;
                 hr_host += t.size() * 8;
@@ -17489,7 +17592,7 @@ struct Model::Impl {
                   " MiB pinned stage on CUDA" + std::to_string(helper_id);
             return false;
         }
-        host_allocs.push_back(m);
+        host_alloc_add(m, maxb);
         hr_stage = (uint8_t*) m;
         hr_host += maxb;
         hr_th = std::thread([this] { hr_loop(); });
@@ -18561,6 +18664,8 @@ struct Model::Impl {
                     st.cpu_ms += now_ms() - tc;
                     st.cpu_experts += nslots;
                     if (l.mtp) st.draft_cpu += nslots;
+                } else if (store && store_ahead && store->covers(l.il)) {
+                    store->cancel_stale(l.il);
                 }
                 if (lc >= 0) lane_answer(ln_cls[(size_t) lc], lt);
                 if (hon) {
@@ -18834,13 +18939,13 @@ struct Model::Impl {
         return true;
     }
     void lane_finish_done(LaneJob& J) {
-        if (J.done_seen || lane_poll_done(J) || ln_no_done.load(std::memory_order_relaxed)) return;
+        if (J.done_seen || lane_poll_done(J) || ln_no_done.load(std::memory_order_acquire)) return;
         // the device has not pulled them all yet (its fetch kernel waits for nothing else); not seen within 200 ms:
         // never waited for again (any pinned store slots stay pinned and are deferred by lane_wait until synced)
         const double t = now_ms();
         for (int it = 0; !lane_poll_done(J); ++it) {
             if (now_ms() - t > 200.0) {
-                ln_no_done.store(true, std::memory_order_relaxed);
+                ln_no_done.store(true, std::memory_order_release);
                 std::fprintf(stderr, "ds4: PCIe lane: the device's pull of streamed experts not seen by the host - "
                                      "decode times the CPU lane alone\n");
                 return;
@@ -18992,7 +19097,7 @@ struct Model::Impl {
             const bool zc = on && l != nullptr && se != nullptr && zc_ok(*l, se[i]);
             int sto_s = -1;
             if (on && !zc && l != nullptr && se != nullptr && store && store->pinned() &&
-                !ln_no_done.load(std::memory_order_relaxed) && store_reads(*l, se[i])) {
+                !ln_no_done.load(std::memory_order_acquire) && store_reads(*l, se[i])) {
                 const int ss = store->acquire(l->il, se[i]);
                 if (ss >= 0) {
                     if (store->dev_mat_of(ss, 0) != 0ull) {
@@ -19015,6 +19120,8 @@ struct Model::Impl {
             }
         }
         ln_job.pre_ready = pre;
+        P->pad[0] = pre;   // bitmask of slots with ready[i][0..2] == seq & bad[i] == 0 already published (ds4_pcie.cuh)
+        P->pad[1] = 0u;
         for (int e = 0; e < pcie::kPullEnt; ++e) P->ent[e] = went != nullptr ? went[e] : (signed char) -1;
         std::atomic_thread_fence(std::memory_order_release);
         *(volatile unsigned*) &P->seq = seq;
@@ -19053,7 +19160,7 @@ struct Model::Impl {
                 static std::atomic<bool> said{false};
                 if (!said.exchange(true))
                     std::fprintf(stderr, "ds4: PCIe lane: reading a streamed expert failed - that token went without it\n");
-            } else if (ln_job.cls != nullptr && ln_job.done_seen && !ln_no_done.load(std::memory_order_relaxed)) {
+            } else if (ln_job.cls != nullptr && ln_job.done_seen && !ln_no_done.load(std::memory_order_acquire)) {
                 // (in place: the device's own time - the host's includes the device's queue before the pull)
                 if (ln_job.warm && ((ln_zc && ln_job.t_dev > 0) || (jpooled && ln_job.t_done > ln_job.t0)))
                     lane_note(*ln_job.cls, true, jn, ln_zc && ln_job.t_dev > 0 ? ln_job.t_dev : ln_job.t_done - ln_job.t0);
@@ -19208,7 +19315,7 @@ struct Model::Impl {
                 static std::atomic<bool> said{false};
                 if (!said.exchange(true))
                     std::fprintf(stderr, "ds4: PCIe lane: reading a streamed expert failed - that token went without it\n");
-            } else if (ln_job.cls != nullptr && ln_job.done_seen && !ln_no_done.load(std::memory_order_relaxed)) {
+            } else if (ln_job.cls != nullptr && ln_job.done_seen && !ln_no_done.load(std::memory_order_acquire)) {
                 // (in place: the device's own time - the host's includes the device's queue before the pull)
                 if (ln_job.warm && ((ln_zc && ln_job.t_dev > 0) || (jpooled && ln_job.t_done > ln_job.t0)))
                     lane_note(*ln_job.cls, true, jn, ln_zc && ln_job.t_dev > 0 ? ln_job.t_dev : ln_job.t_done - ln_job.t0);
@@ -19532,7 +19639,7 @@ struct Model::Impl {
         lane_go(l, di, n, slot, ex, ln_cal_pull, seq);
         const bool ok = cudaStreamSynchronize(D.cs) == cudaSuccess;
         const unsigned bad = lane_wait();
-        if (ok && ln_no_done.load(std::memory_order_relaxed)) lane_drain_deferred();
+        if (ok && ln_no_done.load(std::memory_order_acquire)) lane_drain_deferred();
         if (!ok) cudaGetLastError();
         return ok && bad == 0;
     }
@@ -19610,7 +19717,7 @@ struct Model::Impl {
             k.oc = std::max(0.0, t1 - k.c);
         }
         double s1 = 1e30, s3 = 1e30;
-        lane_stream_ms(l, C.dev, ex, 3, 1, rot, b);   // (the link and the readers awake)
+        lane_stream_ms(l, C.dev, ex, 3, 2, rot, b);   // (the link and the readers awake)
         for (int round = 0; round < 5; ++round) {
             const double a = lane_stream_ms(l, C.dev, ex, 1, 3, rot, b);
             const double c = lane_stream_ms(l, C.dev, ex, 3, 3, rot, b);
@@ -19713,6 +19820,7 @@ struct Model::Impl {
         }
         // each class: its layer's CPU-lane experts (up to 8, in RAM first - read once, so both lanes time warm ones)
         std::vector<std::pair<std::string, pcie::Costs>> cpu_done;   // (a format's CPU lane: timed once)
+        std::vector<char> dev_warmed(ln_dev.size(), 0);
         std::string report;
         bool timed = false;
         for (LaneCls& C : ln_cls) {
@@ -19746,6 +19854,12 @@ struct Model::Impl {
                 cudaMemcpy(b.w, w.data(), w.size() * 4, cudaMemcpyHostToDevice);
                 cudaMemcpy(b.x, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
                 cudaMemset(b.sh, 0, (size_t) g.dim * 4);
+            }
+            if ((size_t) C.dev < dev_warmed.size() && !dev_warmed[(size_t) C.dev]) {
+                // Warm GPU P-state, WDDM queue, and stream_fetch_kernel before timing class 0 (avoids cold first-class spike).
+                size_t wrot = 0;
+                lane_stream_ms(l, C.dev, ex, std::min({3, (int) ex.size(), D.slots}), 3, wrot, b);
+                dev_warmed[(size_t) C.dev] = 1;
             }
             C.key = lane_dev_key(C.dev) + " | " + C.fmt + " | " + std::to_string(cpu_threads()) + " threads, " +
                     std::to_string(ln_readers) + " readers" + (copy_mode ? ", copies" : "") +
@@ -21358,6 +21472,7 @@ struct Model::Impl {
             if (automatic) {
                 ArGroup ar2_group = G.arb;
                 unsigned* progress = nullptr;
+                size_t progress_bytes = 0;
                 // Respect an explicit AR2 setting, including 0. Unset: compare its exact-F32 mode too.
                 if (ar2_implicit) {
                     const size_t bytes = size_t(ar2_group.nm) * ar2_group.slots * kAr2Blocks * 16 * sizeof(unsigned);
@@ -21365,6 +21480,7 @@ struct Model::Impl {
                         std::memset(progress, 0, bytes);
                         ar2_group.pflags = progress;
                         ar2_group.ar2 = 1;
+                        progress_bytes = bytes;
                     } else hipGetLastError();
                 }
                 const int ids[2] = {devs[(size_t) G.mem[0]].id, devs[(size_t) G.mem[1]].id};
@@ -21394,7 +21510,7 @@ struct Model::Impl {
                 }
                 if (result.complete && result.selected == PeerTransport::ar2) {
                     G.arb = ar2_group;
-                    host_allocs.push_back(progress);
+                    host_alloc_add(progress, progress_bytes);
                     progress = nullptr;
                 } else if (result.complete && result.selected == PeerTransport::host && progress)
                     G.arb.ar2 = 0;   // (AR2 by default, measured slower here: the host transport the probe chose)
@@ -23894,20 +24010,64 @@ struct Model::Impl {
         }
     }
 
-    // (DS4_LENT_RAM_GB) the copies' arena, at the load: pinning takes seconds, not for a request to wait on
-    bool lent_ram_init(std::string& err) {
+    static bool lent_ram_lazy() {
+        const char* v = ds4_env("DS4_LENT_RAM_LAZY");
+        return v != nullptr && std::atoi(v) != 0;
+    }
+    bool has_lent_borrow() const {
+        for (const auto& cp : chunks)
+            if (cp != nullptr && cp->borrow && !cp->tp_lend && !cp->x3_lend) return true;
+        return false;
+    }
+    double lent_ram_req_gb(uint64_t avail) const {
         const char* v = std::getenv("DS4_LENT_RAM_GB");
-        const double gb = v != nullptr ? std::atof(v)
-                                       : (devs.size() == 1 && ram_room() >= (uint64_t) 4 << 30 ? 3.5 : 0.0);
-        if (!(gb > 0)) return true;
-        bool any = false;
-        for (const auto& cp : chunks) any = any || (cp != nullptr && cp->borrow && !cp->tp_lend && !cp->x3_lend);
-        if (!any) return true;
+        return v != nullptr ? std::max(0.0, std::atof(v))
+                            : (devs.size() == 1 && avail >= ((uint64_t) 4 << 30) ? 3.5 : 0.0);
+    }
+    // (DS4_LENT_RAM_GB) the copies' arena, at the load (or lazily on first borrow with DS4_LENT_RAM_LAZY=1)
+    bool lent_ram_init(std::string& err, bool lazy_call = false) {
+        if (lc_tried || lc_arena != nullptr) return true;
+        if (!lazy_call && lent_ram_lazy()) {
+            if (has_lent_borrow() && lent_ram_req_gb(ram_room()) > 0.0)
+                std::fprintf(stderr, "ds4: lent experts' RAM copies: deferred until first borrow (DS4_LENT_RAM_LAZY=1)\n");
+            return true;
+        }
+        lc_tried = true;
+        const uint64_t avail = ram_room();
+        const double gb = lent_ram_req_gb(avail);
+        if (!(gb > 0) || !has_lent_borrow()) return true;
         for (const Layer& l : L)
             if (!l.mtp && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4) lc_stride = std::max(lc_stride, l.blob);
         if (lc_stride == 0) return true;
         lc_stride = (lc_stride + 4095) & ~(size_t) 4095;
-        lc_n = (int) ((size_t) (gb * 1073741824.0) / lc_stride);
+        size_t want_b = (size_t) (gb * 1073741824.0);
+        if (lazy_call) {
+            // Respect live RAM/commit headroom and the 75% Windows WDDM pin ceiling when allocating post-store.
+            const double hr_gb = std::max(8.0, store_env("DS4_RAM_HEADROOM_GB", 8.0));
+            const uint64_t hr_b = (uint64_t) (hr_gb * 1e9);
+            const os::Commit com = os::commit();
+            uint64_t safe_b = avail != ~uint64_t{0} ? (avail > hr_b ? avail - hr_b : 0) : (uint64_t) want_b;
+            if (com.avail != ~uint64_t{0}) safe_b = std::min(safe_b, com.avail > hr_b ? com.avail - hr_b : 0);
+#if defined(_WIN32)
+            const uint64_t cur_pin = (uint64_t) host_pinned_bytes + (store ? (uint64_t) store->pinned_bytes() : 0ull);
+            if (com.ram != ~uint64_t{0} && com.ram > 0) {
+                const uint64_t pin_lim = (uint64_t) (0.75 * (double) com.ram);
+                safe_b = std::min(safe_b, pin_lim > cur_pin ? pin_lim - cur_pin : 0);
+            }
+            const double pin_hr_gb = std::max(0.0, store_env("DS4_PIN_HEADROOM_GB", 10.0));
+            const uint64_t pin_hr_b = (uint64_t) (pin_hr_gb * 1e9);
+            if (avail != ~uint64_t{0} && pin_hr_b > 0)
+                safe_b = std::min(safe_b, avail > pin_hr_b ? avail - pin_hr_b : 0);
+#endif
+            if (safe_b < lc_stride) {
+                std::fprintf(stderr, "ds4: DS4_LENT_RAM_LAZY: keeping lent RAM off (avail %.1f GB, safe %.1f GB) to "
+                                     "preserve RAM/PIN headroom - lent experts restore from store/files\n",
+                             avail == ~uint64_t{0} ? 0.0 : avail / 1e9, safe_b / 1e9);
+                return true;
+            }
+            want_b = std::min(want_b, (size_t) safe_b);
+        }
+        lc_n = (int) (want_b / lc_stride);
         if (lc_n <= 0) return true;
         const double t0 = now_ms();
         if (cudaHostAlloc((void**) &lc_arena, (size_t) lc_n * lc_stride, cudaHostAllocPortable) != cudaSuccess) {
@@ -23917,7 +24077,7 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: DS4_LENT_RAM_GB: the copies' %.1f GB could not be pinned - lent experts as before\n", gb);
             return true;
         }
-        host_allocs.push_back(lc_arena);
+        host_alloc_add(lc_arena, (size_t) lc_n * lc_stride);
         lc_owner.assign((size_t) lc_n, {-1, -1});
         lc_stamp.assign((size_t) lc_n, 0);
         std::fprintf(stderr, "ds4: lent experts' RAM copies: %d places of %.1f MB (%.1f GB pinned in %.0f ms)\n", lc_n,
@@ -23958,8 +24118,7 @@ struct Model::Impl {
             }
             void drop_copies() {
                 for (Layer& l : p.L) l.lent_copy.clear();
-                auto it = std::find(p.host_allocs.begin(), p.host_allocs.end(), (void*) p.lc_arena);
-                if (it != p.host_allocs.end()) p.host_allocs.erase(it);
+                p.host_alloc_del(p.lc_arena);
                 if (cudaFreeHost(p.lc_arena) != cudaSuccess) cudaGetLastError();
                 p.lc_arena = nullptr;
                 p.lc_n = p.lc_used = p.lc_hand = 0;
@@ -24104,6 +24263,10 @@ struct Model::Impl {
         if (tp)
             for (Layer& l : L) l.pv_n = l.n_slots;
         ++lc_gen;
+        if (!lc_tried && lc_arena == nullptr && lent_ram_lazy()) {
+            std::string lerr;
+            (void) lent_ram_init(lerr, true);
+        }
         for (size_t di = 0; di < chunks.size(); ++di) {
             if (chunks[di] == nullptr || !chunks[di]->borrow) continue;
             Dev& d = devs[di];
@@ -24633,7 +24796,7 @@ struct Model::Impl {
         while ((int) rf_stage.size() < nt) {   // (pinned staging, kept for the next run)
             uint8_t* p = nullptr;
             if (cudaHostAlloc((void**) &p, rf_bytes, cudaHostAllocPortable) != cudaSuccess) break;
-            host_allocs.push_back(p);
+            host_alloc_add(p, rf_bytes);
             rf_stage.push_back(p);
         }
         // (DS4_TP_BORROW: a group's layer's expert read once, each member's part of it split off into a second pinned
@@ -24643,7 +24806,7 @@ struct Model::Impl {
         while (tp && rf_half.size() < rf_stage.size()) {
             uint8_t* p = nullptr;
             if (cudaHostAlloc((void**) &p, rf_bytes, cudaHostAllocPortable) != cudaSuccess) break;
-            host_allocs.push_back(p);
+            host_alloc_add(p, rf_bytes);
             rf_half.push_back(p);
         }
         const size_t n_th = tp ? std::min(rf_stage.size(), rf_half.size()) : rf_stage.size();
@@ -27764,14 +27927,8 @@ struct Model::Impl {
             const size_t per = (size_t) cols * (ehd + ehd / 32);
             eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
             uint8_t* src = h_eg + (size_t) l.eg * eg_cap * per;
-            for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
-                CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) t * per, (size_t) cols * ehd,
-                                   cudaMemcpyHostToDevice, s));
-            uint8_t* sc = d.eg_rows + (size_t) T * cols * ehd;
-            for (int t = 0; t < T; ++t)
-                CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) t * per + (size_t) cols * ehd,
-                                   (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
-            engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, (int) eg_q6k[(size_t) l.eg]);
+            CK(cudaMemcpyAsync(d.eg_rows, src, (size_t) T * per, cudaMemcpyHostToDevice, s));
+            engram_dequant_tok(d.eg_rows, per, cols, T, ehd, d.eg_x, s, (int) eg_q6k[(size_t) l.eg]);
             if (!mv(d, {job(l.eg_wkv, d.eg_x, d.eg_kv, T, (size_t) cols * ehd, (size_t) (H + 1) * D)}, err)) return false;
             engram_gate(d.h, d.eg_kv, l.eg_w, H, D, T, g.eps, s);
         }

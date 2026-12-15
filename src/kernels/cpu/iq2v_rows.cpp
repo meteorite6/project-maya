@@ -64,6 +64,9 @@
 namespace maya::kernels::cpu::iq2v {
 namespace {
 inline float h2f(uint16_t h) {   // F16 -> F32, exactly
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX512F__))
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h)));
+#else
     const uint32_t s = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
     uint32_t b;
     if (e == 0) {
@@ -78,6 +81,7 @@ inline float h2f(uint16_t h) {   // F16 -> F32, exactly
     float f;
     std::memcpy(&f, &b, 4);
     return f;
+#endif
 }
 inline uint32_t u32(const uint8_t* p) {
     uint32_t v;
@@ -177,6 +181,8 @@ IQ2V_Z void rowsz(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* 
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     int i = 0, r = 0;
     for (long long b = 0; b < nbt; ++b, blk += BB) {
+        _mm_prefetch((const char*) blk + 2048, _MM_HINT_T0);
+        _mm_prefetch((const char*) blk + 2048 + 64, _MM_HINT_T0);
         const __m512i S = nS, SC = nSC;
         const uint8_t* qs = blk + 2;
         prepz(b + 1 < nbt ? qs + BB : qs, fld, ks0, ks1, one, nS, nSC);
@@ -239,6 +245,8 @@ IQ2V_Z void rowszs(const uint8_t* w, size_t rb, int nb, const block_q8_K* const*
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     int i = 0, r = 0;
     for (long long b = 0; b < nbt; ++b, blk += BB) {
+        _mm_prefetch((const char*) blk + 2048, _MM_HINT_T0);
+        _mm_prefetch((const char*) blk + 2048 + 64, _MM_HINT_T0);
         const __m512i Z = _mm512_castsi256_si512(nZ);
         const uint16_t* ix = ix2[b & 1];
         nZ = prepzs(b + 1 < nbt ? blk + BB : blk, qhb, qhs, ix2[(b + 1) & 1]);

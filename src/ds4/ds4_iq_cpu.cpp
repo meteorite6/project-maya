@@ -1855,6 +1855,8 @@ struct FastIq2Cfg {
 static const FastIqCfg& fast_iq1m_cfg();
 static const FastIqCfg& fast_iq1s_cfg();
 static const FastIq2Cfg& fast_iq2xxs_cfg();
+static const FastIqCfg& fast_iq2xs_cfg();
+static const FastIqCfg& fast_iq2s_cfg();
 #endif
 
 void iq_cpu_prepare_rows(int type) {
@@ -1862,6 +1864,8 @@ void iq_cpu_prepare_rows(int type) {
     if (type == GGML_TYPE_IQ1_M) (void) fast_iq1m_cfg();
     else if (type == GGML_TYPE_IQ1_S) (void) fast_iq1s_cfg();
     else if (type == GGML_TYPE_IQ2_XXS) (void) fast_iq2xxs_cfg();
+    else if (type == GGML_TYPE_IQ2_XS) (void) fast_iq2xs_cfg();
+    else if (type == GGML_TYPE_IQ2_S) (void) fast_iq2s_cfg();
 #endif
     // Keep all original checks and fallback decisions; only their first-use time moves to load.
     detail::prepare_cpu_rows(type, GGML_TYPE_IQ1_S, own_nt, kc::native_rows1_exact, kc::native_multi_rows_exact);
@@ -2119,6 +2123,40 @@ static bool fast_iq2xxs_use(int nt) {
     if (nt <= 4 || nt == 7 || nt == 8) return c.ok4;
     return c.ok6;
 }
+
+static const FastIqCfg& fast_iq2xs_cfg() {
+    static const FastIqCfg cfg = [] {
+        FastIqCfg c;
+        if (iq1v_disabled_by_env("DS4_FAST_IQ2XS")) return c;
+        if (!isa().z512 || !isa().f16c || !kc::iq1v::iq2xs_ok()) return c;
+        auto down_fn = [](const uint8_t* w, size_t rb, int n, const void* const* ap, int nt, float* const* op,
+                          int r0, int r1) { kc::iq1v::iq2xs_down(w, rb, n, ap, nt, op, r0, r1); };
+        for (int nt : {1, 2, 3, 4, 5, 6})
+            if (!iq1v_check_exact(GGML_TYPE_IQ2_XS, down_fn, nt)) return c;
+        c.ok = true;
+        if (std::getenv("DS4_IQ_VERBOSE") != nullptr)
+            std::fprintf(stderr, "ds4: CPU lane IQ2_XS fast rows: iq1v AVX-512 VBMI+BITALG+VNNI (NT=1..6, exact)\n");
+        return c;
+    }();
+    return cfg;
+}
+
+static const FastIqCfg& fast_iq2s_cfg() {
+    static const FastIqCfg cfg = [] {
+        FastIqCfg c;
+        if (iq1v_disabled_by_env("DS4_FAST_IQ2S")) return c;
+        if (!isa().z512 || !isa().f16c || !kc::iq1v::z512_ok()) return c;
+        auto down_fn = [](const uint8_t* w, size_t rb, int n, const void* const* ap, int nt, float* const* op,
+                          int r0, int r1) { kc::iq1v::iq2s_down(w, rb, n, ap, nt, op, r0, r1); };
+        for (int nt : {1, 2, 3, 4, 5, 6})
+            if (!iq1v_check_exact(GGML_TYPE_IQ2_S, down_fn, nt)) return c;
+        c.ok = true;
+        if (std::getenv("DS4_IQ_VERBOSE") != nullptr)
+            std::fprintf(stderr, "ds4: CPU lane IQ2_S fast rows: iq1v AVX-512 VNNI (NT=1..6, no stack spill, exact)\n");
+        return c;
+    }();
+    return cfg;
+}
 #endif
 
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
@@ -2135,6 +2173,14 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
         }
         if (f.tg == GGML_TYPE_IQ2_XXS && fast_iq2xxs_use(nt)) {
             kc::iq1v::iq2xxs_gate_up(gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit);
+            return;
+        }
+        if (f.tg == GGML_TYPE_IQ2_XS && fast_iq2xs_cfg().ok) {
+            kc::iq1v::iq2xs_gate_up(gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit);
+            return;
+        }
+        if (f.tg == GGML_TYPE_IQ2_S && fast_iq2s_cfg().ok) {
+            kc::iq1v::iq2s_gate_up(gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit);
             return;
         }
     }
@@ -2193,6 +2239,14 @@ void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int
         }
         if (f.td == GGML_TYPE_IQ2_XXS && fast_iq2xxs_use(nt)) {
             kc::iq1v::iq2xxs_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
+            return;
+        }
+        if (f.td == GGML_TYPE_IQ2_XS && fast_iq2xs_cfg().ok) {
+            kc::iq1v::iq2xs_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
+            return;
+        }
+        if (f.td == GGML_TYPE_IQ2_S && fast_iq2s_cfg().ok) {
+            kc::iq1v::iq2s_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
             return;
         }
     }
