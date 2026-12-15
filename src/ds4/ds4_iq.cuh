@@ -204,4 +204,8 @@ bool decode_values(int type, const uint8_t* w, int k, int n, float* sub, float* 
 bool persist_on();
 void set_persist(int on);
 
+/// Pre-load hot decode kernels and apply per-device cudaFuncSetAttribute / occupancy queries on the current device
+/// before launching a concurrent resident kernel (avoids WDDM/lazy-load stalls during decode).  No-op while capturing.
+void warmup_decode(cudaStream_t s);
+
 }  // namespace maya::ds4::gguf::iq

@@ -2698,7 +2698,7 @@ __device__ __forceinline__ void q6_mma_s8(uint32_t a0, uint32_t a1, uint32_t b0,
 // odd chunks read 8 B earlier so src is 16B-aligned and strictly in-bounds); CG16=2: 16-byte cp.async.cg (contiguous
 // ld == nch * 840, ld % 16 == 8, odd nch, n % 16 == 0, pad = ((r ^ ch) & 1) * 8).
 template <int NT, int CG16 = 0>
-__global__ void __launch_bounds__(kThreads) q6k_mv_tc_4_kernel(const Jobs J) {
+__global__ void __launch_bounds__(kThreads, NT == 1 ? 3 : 1) q6k_mv_tc_4_kernel(const Jobs J) {
     static_assert(CG16 == 0 || CG16 == 1 || CG16 == 2, "CG16 mode");
     pdl_wait();
     pdl_trigger();
@@ -2719,11 +2719,18 @@ __global__ void __launch_bounds__(kThreads) q6k_mv_tc_4_kernel(const Jobs J) {
         if (ch < nch) {
             uint8_t* dst = tc_sm + (ch & 1) * (kR * kStr);
             const uint8_t* src = W0 + (size_t) ch * kRaw;
-            if constexpr (CG16 != 0) {
-#pragma unroll
+            if constexpr (CG16 == 1) {
+                src -= (ch & 1) << 3;
+#pragma unroll 1
                 for (int i = tid; i < kR * kP16; i += kThreads) {
                     const int r = i / kP16, p = i - r * kP16;
-                    const int pad = CG16 == 2 ? (((r ^ ch) & 1) << 3) : ((ch & 1) << 3);
+                    q6_cp16(dst + r * kStr + p * 16, src + (size_t) r * b.ld + p * 16);
+                }
+            } else if constexpr (CG16 == 2) {
+#pragma unroll 1
+                for (int i = tid; i < kR * kP16; i += kThreads) {
+                    const int r = i / kP16, p = i - r * kP16;
+                    const int pad = ((r ^ ch) & 1) << 3;
                     q6_cp16(dst + r * kStr + p * 16, src + (size_t) r * b.ld - pad + p * 16);
                 }
             } else {
@@ -2787,13 +2794,13 @@ __global__ void __launch_bounds__(kThreads) q6k_mv_tc_4_kernel(const Jobs J) {
         ldB(ch + 1);
         q6_wait<1>();
         __syncthreads();
-        const uint8_t* st = tc_sm + (ch & 1) * (kR * kStr);
-        const int gpad = CG16 == 2 ? (((g ^ ch) & 1) << 3) : (CG16 == 1 ? ((ch & 1) << 3) : 0);
+        const uint8_t* st = tc_sm + (ch & 1) * (kR * kStr) +
+                            (CG16 == 2 ? (((g ^ ch) & 1) << 3) : (CG16 == 1 ? ((ch & 1) << 3) : 0));
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int c = cls[i], jsb = c >> 3, ib = c & 7, hf = ib >> 2, qt = ib & 3;
             const int ql_off = 64 * hf + 32 * (qt & 1) + 4 * t, qh_off = 128 + 32 * hf + 4 * t;
-            const uint8_t* ra = st + g * kStr + gpad + jsb * 210;
+            const uint8_t* ra = st + g * kStr + jsb * 210;
             const uint8_t* rb = ra + 8 * kStr;
             uint32_t la0, la1, ha0, ha1, lb0, lb1, hb0, hb1;
             if ((jsb & 1) == 0) {
@@ -2903,6 +2910,11 @@ __global__ void __launch_bounds__(kThreads) q6k_mv_tc_5_kernel(const Jobs J) {
             X0[si] = 2 * t < ncol ? b.xd[(size_t) (2 * t) * kNsb + kb] : 0.0f;
             X1[si] = 2 * t + 1 < ncol ? b.xd[(size_t) (2 * t + 1) * kNsb + kb] : 0.0f;
         }
+    } else {
+        (void) B0;
+        (void) B1;
+        (void) X0;
+        (void) X1;
     }
     q6_wait<0>();
     __syncthreads();
@@ -5387,6 +5399,94 @@ void quant_f16_to_fp8(const uint16_t* src, int rows, int k, uint8_t* dst, float*
     pdl_launch(quant_f16_to_fp8_kernel, dim3((unsigned) rows), kThreads, 0, s, src, rows, k, dst, sc);
 #else
     (void) src; (void) rows; (void) k; (void) dst; (void) sc; (void) s;
+#endif
+}
+
+#if !defined(MAYA_USE_HIP)
+template <int T, int NE>
+static void warm_iq_ne() {
+    auto ld = [](auto k) {
+        cudaFuncAttributes fa{};
+        (void) cudaFuncGetAttributes(&fa, k);
+    };
+#if DS4_IQ_PERSIST_BUILD
+    if constexpr (kPersist<T, 0>) {
+        if (persist_plain<T>()) {
+            (void) persist_blocks<gate_up_kernel<T, NE, 1, false, kGuRW, 0, true>>(1);
+            (void) persist_blocks<down_kernel<T, NE, 1, false, kDnRW, true>>(1);
+            if constexpr (dn_pair_iq2_type_ok(T, NE, kIQ2_XXS, kIQ2_XS, kIQ2_S, kIQ1_S) && kDnRW == 2)
+                (void) persist_blocks<down_kernel<T, NE, 1, false, 4, true, true>>(1);
+            return;
+        }
+    }
+#endif
+    if constexpr (!kPersist<T, 0> && T != kIQ1_S && T != kIQ1_M) ld(down_kernel<T, NE, 1, false, 4>);
+    if constexpr (dn_pair_iq2_type_ok(T, NE, kIQ2_XXS, kIQ2_XS, kIQ2_S, kIQ1_S) && !kPersist<T, 0> && kDnRW == 2)
+        ld(down_kernel<T, NE, 1, false, 4, false, true>);
+    if constexpr (T == kIQ2_XXS && NE <= 5 && kGuRW == 1) ld(gate_up_kernel<T, NE, 1, false, 2, 0, false, true>);
+    ld(gate_up_kernel<T, NE, 1, false, kGuRW, 0>);
+    ld(down_kernel<T, NE>);
+}
+template <int T>
+static void warm_iq_t() {
+    warm_iq_ne<T, 1>();
+    warm_iq_ne<T, 4>();
+    warm_iq_ne<T, 5>();
+    warm_iq_ne<T, 6>();
+    warm_iq_ne<T, 8>();
+    warm_iq_ne<T, 16>();
+}
+template <int T>
+static void warm_mv_t() {
+    auto ld = [](auto k) {
+        cudaFuncAttributes fa{};
+        (void) cudaFuncGetAttributes(&fa, k);
+    };
+    ld(mv_rows_kernel<T, 1, 2>);
+    ld(mv_rows_kernel<T, 1, 4>);
+    ld(mv_rows_kernel<T, 2, 2>);
+    ld(mv_rows_kernel<T, 2, 4>);
+    ld(mv_rows_kernel<T, 4, 2, false, true>);
+    ld(mv_rows_kernel<T, 4, 4>);
+    ld(mv_rows_kernel<T, 5, 2, false, true>);
+    ld(mv_rows_kernel<T, 5, 4>);
+    ld(mv_rows_kernel<T, 6, 2, false, true>);
+    ld(mv_rows_kernel<T, 6, 4>);
+}
+#endif
+
+void warmup_decode(cudaStream_t s) {
+#if !defined(MAYA_USE_HIP)
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (q6_tc_dev()) {
+        q6_tc_carve<q6k_mv_tc_4_kernel<1, 0>>(s);
+        q6_tc_carve<q6k_mv_tc_4_kernel<1, 1>>(s);
+        q6_tc_carve<q6k_mv_tc_4_kernel<1, 2>>(s);
+        q6_tc_carve<q6k_mv_tc_4_kernel<2, 0>>(s);
+        q6_tc_carve<q6k_mv_tc_4_kernel<2, 1>>(s);
+        q6_tc_carve<q6k_mv_tc_4_kernel<2, 2>>(s);
+        q6_tc_carve<q6k_mv_tc_5_kernel<1>>(s);
+        q6_tc_carve<q6k_mv_tc_5_kernel<2>>(s);
+        if constexpr (kMinMV < 0) {
+            q6_tc_carve<q5k_mv_tc_kernel<1>>(s);
+            q6_tc_carve<q5k_mv_tc_kernel<2>>(s);
+        }
+    }
+    ensure_iq1s_h2(s);
+    warm_iq_t<kIQ1_S>();
+    warm_iq_t<kIQ1_M>();
+    warm_iq_t<kIQ2_XXS>();
+    warm_iq_t<kIQ2_XS>();
+    warm_iq_t<kIQ2_S>();
+    warm_mv_t<kQ6_K>();
+    warm_mv_t<kQ5_K>();
+    (void) cudaGetLastError();
+#else
+    (void) s;
 #endif
 }
 

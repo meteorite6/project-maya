@@ -699,4 +699,8 @@ private:
 void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, int mi, unsigned seq, void* scratch,
                     cudaStream_t s, const ArAux& aux);
 
+/// Pre-load hot decode kernels and apply per-device cudaFuncSetAttribute (carveout / dynamic SMEM opt-in) on the
+/// current device before launching a concurrent resident kernel (avoids WDDM/lazy-load stalls).  No-op while capturing.
+void warmup_decode(cudaStream_t s);
+
 }  // namespace maya::ds4

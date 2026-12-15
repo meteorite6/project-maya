@@ -56,12 +56,14 @@ struct Pull {
 //   [kPullCnt]                  : blocks-done counter (the last block resets to 0 and sets Pull::done)
 //   [kPullPre]                  : pre_ready bitmask mirrored from Pull::pad[0]
 //   [kPullSkip]                 : skip_copy bitmask mirrored from Pull::pad[1] (already-landed VRAM prefetch slots)
+//   [kPullDone]                 : GPU-local done seq written right before Pull::done (zero-PCIe gate for prefetch SM)
 //   [kPullMeta .. kPullFlags-1] : even-aligned 64-bit pointer cache copied once by block 0 from host Pull:
 //                                 src[kSlots], mat[kSlots][3], dst[kSlots] (5 * kSlots uint64 = 10 * kSlots uint32)
 constexpr int kPullCnt = 1 + kSlots * 3;
 constexpr int kPullPre = kPullCnt + 1;
 constexpr int kPullSkip = kPullCnt + 2;
-constexpr int kPullMeta = (kPullSkip + 2) & ~1;
+constexpr int kPullDone = kPullCnt + 3;
+constexpr int kPullMeta = (kPullDone + 2) & ~1;
 constexpr int kPullMetaU64 = kSlots * 5;
 constexpr int kPullFlags = kPullMeta + kPullMetaU64 * 2;
 
@@ -222,6 +224,7 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
         if (atomicAdd(&dflag[kPullCnt], 1u) == gridDim.x - 1) {
             dflag[kPullCnt] = 0u;
             ((volatile Pull*) p)->t_end = pull_clock();
+            df[kPullDone] = seq;
             __threadfence_system();
             ((volatile Pull*) p)->done = seq;
             __threadfence_system();
@@ -260,8 +263,464 @@ inline void stream_fetch_win(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vr
                (unsigned long long*) nullptr, (unsigned long long*) nullptr, kSlots, wplan, T * 8);
 }
 
-constexpr int kAheadBanks = 2;   // ping-pong VRAM banks: bank = target_layer & 1
-constexpr int kAheadMax = 8;     // max prefetched experts per bank
+constexpr int kAheadBanks = 2;     // ping-pong VRAM banks: bank = target_layer & 1
+constexpr int kAheadMax = 8;       // max prefetched experts per bank
+constexpr int kAheadThreads = 128; // 4 warps/CTA to preserve sm_120 co-resident occupancy on prefetch SMs
+
+/// Host-mapped per-bank descriptor for GPU-side `stream_prefetch_kernel` (zero host CUDA calls during decode).
+struct AheadPullSlot {
+    unsigned gen;                    // monotonic >= 1
+    unsigned done_gen;               // GPU writes == gen after all blocks finish/abort this job
+    unsigned ready_mask;             // GPU writes ((1u << (q + 1)) - 1u) after expert q barrier + system fence
+    unsigned n;                      // 1..kAheadMax
+    unsigned gate_seq;               // 0 = no gate; else wait until *gate_flag == gate_seq
+    unsigned pad;
+    unsigned long long dev_mat[kAheadMax][3];   // store->dev_mat_of(sto, r) or zc_mat (16B-aligned)
+    unsigned long long dst_off[kAheadMax][3];   // l.lay.trellis[r] (16B-aligned)
+    unsigned long long bytes[kAheadMax][3];     // mx_part_bytes(l, r)
+};
+/// Host-mapped control & telemetry block for one device's per-window `stream_prefetch_kernel` on `D.cs`.
+struct AheadPull {
+    unsigned long long latest_cmd;   // host: ((uint64_t) gen << 1) | (bank & 1u), written last w/ release fence
+    unsigned abort_gen;              // host: >= sm_slot_gen[l&1] right after probe(l)
+    unsigned quit_win;               // host: == win_id at li == g.nl - 1 / end_win / error / drain
+    unsigned skipped_to;             // GPU: highest gen skipped/preceded before active job (monotone <= latest_gen - 1)
+    unsigned win_started;            // GPU: == win_id on block 0 entry
+    unsigned exited_win;             // GPU: == win_id on last-block exit (w/ __threadfence_system())
+    unsigned timed_out;              // GPU: 1 if window timeout fired (host must zero adflag[0..7] on next sync)
+    unsigned pad;
+    unsigned long long gpu_jobs, gpu_issued, gpu_landed, gpu_aborted;
+    unsigned long long gpu_gate_ns, gpu_copy_ns;
+    AheadPullSlot slot[kAheadBanks]; // bank = target_layer & 1
+};
+static_assert(offsetof(AheadPull, latest_cmd) % 8 == 0, "AheadPull::latest_cmd must be 8B-aligned");
+static_assert(offsetof(AheadPull, slot) % 8 == 0, "AheadPull::slot must be 8B-aligned");
+
+// Device scratch flags & cached slot metadata for stream_prefetch_kernel (adflag [kAheadFlags], zeroed once at alloc;
+// the last exiting block resets [0..7] to 0 on clean exit; if timed_out != 0, host resets [0..7] before reuse):
+constexpr int kAheadBarCnt = 0;
+constexpr int kAheadBarGen = 1;
+constexpr int kAheadJobGen = 2;
+constexpr int kAheadCmd = 3;       // 0 = idle, 1 = run job, 2 = quit
+constexpr int kAheadStepGen = 4;
+constexpr int kAheadStepGo = 5;    // 1 = copy next expert, 0 = abort remaining experts of current job
+constexpr int kAheadCurN = 6;
+constexpr int kAheadCurBank = 7;
+constexpr int kAheadMeta = 8;      // even-aligned uint64 cache: dev_mat[24], dst_off[24], bytes[24]
+constexpr int kAheadMetaU64 = kAheadMax * 3 * 3;
+constexpr int kAheadFlags = 160;
+static_assert(kAheadMeta + kAheadMetaU64 * 2 <= kAheadFlags, "kAheadFlags too small");
+
+__device__ __forceinline__ bool ahead_timed_out(unsigned long long deadline) {
+    return deadline != 0ull && pull_clock() >= deadline;
+}
+
+__device__ __forceinline__ void ahead_copy_mat(const uint4* __restrict__ src, uint4* __restrict__ dst, unsigned n16,
+                                               unsigned j0, unsigned step) {
+    if (j0 >= n16) return;
+    const uint4* __restrict__ s = src + j0;
+    uint4* __restrict__ d = dst + j0;
+    unsigned rem = n16 - j0;
+    const unsigned step4 = step * 4u;
+#pragma unroll 1
+    while (rem >= step4) {
+        const uint4 v0 = pull_ld_u4(s);
+        const uint4 v1 = pull_ld_u4(s + step);
+        const uint4 v2 = pull_ld_u4(s + step * 2u);
+        const uint4 v3 = pull_ld_u4(s + step * 3u);
+        d[0] = v0;
+        d[step] = v1;
+        d[step * 2u] = v2;
+        d[step * 3u] = v3;
+        s += step4;
+        d += step4;
+        rem -= step4;
+    }
+#pragma unroll 1
+    while (rem > 0u) {
+        *d = pull_ld_u4(s);
+        if (rem <= step) break;
+        s += step;
+        d += step;
+        rem -= step;
+    }
+}
+
+// Monotonic cross-block barrier with deadline guard.  When `pub_ptr != nullptr`, the last arriving block publishes
+// `*pub_ptr = pub_val` with system-scope fences *before* releasing waiting blocks (so block 0 cannot observe completion
+// and set `done_gen` before `ready_mask` is visible to the host).  Returns false on deadline timeout.
+__device__ __forceinline__ bool ahead_barrier_pub(volatile unsigned* df, unsigned* raw_df, unsigned bar_gen,
+                                                  unsigned long long deadline, volatile unsigned* pub_ptr,
+                                                  unsigned pub_val, int& s_res) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        if (ahead_timed_out(deadline)) {
+            s_res = 0;
+        } else if (atomicAdd(&raw_df[kAheadBarCnt], 1u) == gridDim.x - 1u) {
+            df[kAheadBarCnt] = 0u;
+            if (pub_ptr != nullptr) {
+                __threadfence_system();
+                *pub_ptr = pub_val;
+                __threadfence_system();
+            } else {
+                __threadfence();
+            }
+            df[kAheadBarGen] = bar_gen;
+            __threadfence();
+            s_res = 2;
+        } else {
+            unsigned ns = 32u;
+            int r = 1;
+            while (df[kAheadBarGen] != bar_gen) {
+                if (ahead_timed_out(deadline)) {
+                    r = 0;
+                    break;
+                }
+                pull_nap_backoff(ns);
+            }
+            if (r != 0) __threadfence();
+            s_res = r;
+        }
+    }
+    __syncthreads();
+    return s_res != 0;
+}
+
+// Per-window GPU-side prefetcher launched once on high-priority non-blocking `D.cs` (outside graph capture, never
+// `pdl_launch`).  Only block 0 thread 0 polls host-mapped `AheadPull` and VRAM `gate_flag` (`D.dflag + kPullDone`),
+// while all other warps sleep at `__syncthreads()` and blocks 1..B-1 poll `adflag` in L2/GDDR7 only.  `128 * 12 = 1536`
+// matches sm_120 max threads/SM without warning.  Bounded by `timeout_ns` (and `quit_win == win_id`) for TDR safety.
+__global__ void __launch_bounds__(kAheadThreads, 12)
+stream_prefetch_kernel(AheadPull* ap, unsigned win_id, unsigned* adflag, uint8_t* bank0, uint8_t* bank1, size_t stride,
+                       const volatile unsigned* gate_flag, unsigned long long timeout_ns) {
+    __shared__ unsigned long long s_mat[kAheadMax * 3];
+    __shared__ unsigned long long s_off[kAheadMax * 3];
+    __shared__ unsigned long long s_bytes[kAheadMax * 3];
+    __shared__ unsigned long long s_deadline;
+    __shared__ unsigned long long s_t_copy0;
+    __shared__ unsigned s_cmd, s_n, s_bank, s_gen, s_go, s_to;
+    __shared__ unsigned s_bar_gen, s_job_gen, s_step_gen, s_last_gen, s_prev_skip;
+    __shared__ int s_bar_res;
+
+    const int tid = threadIdx.x;
+    volatile AheadPull* vp = (volatile AheadPull*) ap;
+    volatile unsigned* df = adflag;
+    if (tid == 0) {
+        const unsigned long long t0 = pull_clock();
+        s_deadline = (t0 != 0ull && timeout_ns != 0ull) ? (t0 + timeout_ns) : 0ull;
+        s_bar_gen = 0u;
+        s_job_gen = 0u;
+        s_step_gen = 0u;
+        s_last_gen = 0u;
+        s_prev_skip = 0u;
+        s_to = 0u;
+        if (blockIdx.x == 0) {
+            vp->win_started = win_id;
+            __threadfence_system();
+        }
+    }
+    __syncthreads();
+
+    for (;;) {
+        if (blockIdx.x == 0) {
+            if (tid == 0) {
+                unsigned ns = 64u;
+                s_cmd = 0u;
+                for (;;) {
+                    if (vp->quit_win == win_id) {
+                        s_cmd = 2u;
+                        break;
+                    }
+                    if (ahead_timed_out(s_deadline)) {
+                        s_to = 1u;
+                        break;
+                    }
+                    const unsigned long long cmd = vp->latest_cmd;
+                    const unsigned gen = (unsigned) (cmd >> 1);
+                    if (gen == 0u || gen <= s_last_gen) {
+                        pull_nap_backoff(ns);
+                        continue;
+                    }
+                    __threadfence_system();
+                    const unsigned bank = (unsigned) (cmd & 1ull);
+                    s_last_gen = gen;
+                    // Acknowledge any skipped generations (< gen) so the host can immediately unpin & reuse their bank.
+                    if (gen > 1u && gen - 1u > s_prev_skip) {
+                        s_prev_skip = gen - 1u;
+                        vp->skipped_to = s_prev_skip;
+                        __threadfence_system();
+                    }
+                    const unsigned n_raw = vp->slot[bank].n;
+                    const unsigned n_clamped = n_raw > (unsigned) kAheadMax ? (unsigned) kAheadMax : n_raw;
+                    const unsigned gseq = vp->slot[bank].gate_seq;
+                    if (n_clamped == 0u || vp->abort_gen >= gen || (unsigned) (vp->latest_cmd >> 1) != gen ||
+                        vp->quit_win == win_id) {
+                        if (n_clamped > 0u) vp->gpu_aborted = vp->gpu_aborted + 1ull;
+                        vp->slot[bank].done_gen = gen;
+                        __threadfence_system();
+                        ns = 64u;
+                        continue;
+                    }
+                    if (gseq != 0u && gate_flag != nullptr) {
+                        const unsigned long long gt0 = pull_clock();
+                        const unsigned long long g_dead = gt0 != 0ull ? (gt0 + 20000000ull) : 0ull;   // 20 ms gate cap
+                        unsigned gns = 64u;
+                        bool g_abort = false;
+                        for (unsigned git = 0u; *gate_flag != gseq; ++git) {
+                            if ((git & 3u) == 0u) {
+                                if (vp->quit_win == win_id) {
+                                    g_abort = true;
+                                    s_cmd = 2u;
+                                    break;
+                                }
+                                if (ahead_timed_out(s_deadline)) {
+                                    g_abort = true;
+                                    s_to = 1u;
+                                    break;
+                                }
+                                if (vp->abort_gen >= gen || (unsigned) (vp->latest_cmd >> 1) != gen ||
+                                    ahead_timed_out(g_dead)) {
+                                    g_abort = true;
+                                    break;
+                                }
+                            }
+                            pull_nap_backoff(gns);
+                        }
+                        const unsigned long long gt1 = pull_clock();
+                        if (gt1 > gt0) vp->gpu_gate_ns = vp->gpu_gate_ns + (gt1 - gt0);
+                        if (!g_abort) {
+                            if (vp->quit_win == win_id) { g_abort = true; s_cmd = 2u; }
+                            else if (vp->abort_gen >= gen || (unsigned) (vp->latest_cmd >> 1) != gen) g_abort = true;
+                        }
+                        if (g_abort) {
+                            if (s_to != 0u) break;
+                            vp->gpu_aborted = vp->gpu_aborted + 1ull;
+                            vp->slot[bank].done_gen = gen;
+                            __threadfence_system();
+                            if (s_cmd == 2u) break;
+                            ns = 64u;
+                            continue;
+                        }
+                        __threadfence();
+                    }
+                    s_gen = gen;
+                    s_bank = bank;
+                    s_n = n_clamped;
+                    s_cmd = 1u;
+                    vp->gpu_jobs = vp->gpu_jobs + 1ull;
+                    s_t_copy0 = pull_clock();
+                    break;
+                }
+            }
+            __syncthreads();
+            if (s_to != 0u) {
+                if (tid == 0) {
+                    vp->timed_out = 1u;
+                    __threadfence_system();
+                }
+                return;
+            }
+            if (s_cmd == 1u) {
+                const unsigned b = s_bank;
+                const unsigned nm = s_n * 3u;
+                if ((unsigned) tid < nm) {
+                    const unsigned q = (unsigned) tid / 3u;
+                    const unsigned r = (unsigned) tid - q * 3u;
+                    volatile unsigned long long* dm = (volatile unsigned long long*) (adflag + kAheadMeta);
+                    const unsigned long long mt = vp->slot[b].dev_mat[q][r];
+                    const unsigned long long of = vp->slot[b].dst_off[q][r];
+                    const unsigned long long by = vp->slot[b].bytes[q][r];
+                    s_mat[tid] = mt;
+                    s_off[tid] = of;
+                    s_bytes[tid] = by;
+                    dm[tid] = mt;
+                    dm[kAheadMax * 3 + tid] = of;
+                    dm[kAheadMax * 3 * 2 + tid] = by;
+                    __threadfence();
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                df[kAheadCmd] = s_cmd;
+                if (s_cmd == 1u) {
+                    df[kAheadCurN] = s_n;
+                    df[kAheadCurBank] = s_bank;
+                }
+                __threadfence();
+                const unsigned jg = s_job_gen + 1u;
+                s_job_gen = jg;
+                df[kAheadJobGen] = jg;
+                __threadfence();
+            }
+        } else {
+            if (tid == 0) {
+                const unsigned want_jg = s_job_gen + 1u;
+                unsigned ns = 64u;
+                while (df[kAheadJobGen] != want_jg) {
+                    if (ahead_timed_out(s_deadline)) {
+                        s_to = 1u;
+                        break;
+                    }
+                    pull_nap_backoff(ns);
+                }
+                if (s_to == 0u) {
+                    __threadfence();
+                    s_job_gen = want_jg;
+                    s_cmd = df[kAheadCmd];
+                    if (s_cmd == 1u) {
+                        s_n = df[kAheadCurN];
+                        s_bank = df[kAheadCurBank];
+                    }
+                }
+            }
+            __syncthreads();
+            if (s_to != 0u) {
+                if (tid == 0) {
+                    vp->timed_out = 1u;
+                    __threadfence_system();
+                }
+                return;
+            }
+            if (s_cmd == 1u && (unsigned) tid < s_n * 3u) {
+                volatile const unsigned long long* dm = (volatile const unsigned long long*) (adflag + kAheadMeta);
+                s_mat[tid] = dm[tid];
+                s_off[tid] = dm[kAheadMax * 3 + tid];
+                s_bytes[tid] = dm[kAheadMax * 3 * 2 + tid];
+            }
+        }
+        __syncthreads();
+        if (s_cmd != 1u) break;
+
+        for (unsigned q = 0u; q < s_n; ++q) {
+            if (q > 0u) {
+                if (tid == 0) {
+                    const unsigned sg = s_step_gen + 1u;
+                    s_step_gen = sg;
+                    if (blockIdx.x == 0) {
+                        const unsigned go = (vp->abort_gen >= s_gen || (unsigned) (vp->latest_cmd >> 1) != s_gen ||
+                                             vp->quit_win == win_id || ahead_timed_out(s_deadline))
+                                                ? 0u
+                                                : 1u;
+                        if (go == 0u) vp->gpu_aborted = vp->gpu_aborted + 1ull;
+                        s_go = go;
+                        df[kAheadStepGo] = go;
+                        __threadfence();
+                        df[kAheadStepGen] = sg;
+                        __threadfence();
+                    } else {
+                        unsigned ns = 32u;
+                        while (df[kAheadStepGen] != sg) {
+                            if (ahead_timed_out(s_deadline)) {
+                                s_to = 1u;
+                                break;
+                            }
+                            pull_nap_backoff(ns);
+                        }
+                        if (s_to == 0u) {
+                            __threadfence();
+                            s_go = df[kAheadStepGo];
+                        }
+                    }
+                }
+                __syncthreads();
+                if (s_to != 0u) {
+                    if (tid == 0) {
+                        vp->timed_out = 1u;
+                        __threadfence_system();
+                    }
+                    return;
+                }
+                if (s_go == 0u) break;
+            }
+
+            if (blockIdx.x == 0 && tid == 0) vp->gpu_issued = vp->gpu_issued + 1ull;
+            bool q_valid = gridDim.x <= 0x00010000u;
+            const unsigned step = (unsigned) gridDim.x * (unsigned) kAheadThreads;
+            const unsigned j0 = (unsigned) blockIdx.x * (unsigned) kAheadThreads + (unsigned) tid;
+#pragma unroll 1
+            for (unsigned r = 0u; r < 3u && q_valid; ++r) {
+                const unsigned idx = q * 3u + r;
+                const unsigned long long by = s_bytes[idx];
+                if (by == 0ull) continue;
+                const unsigned long long mt = s_mat[idx];
+                const unsigned long long of = s_off[idx];
+                if (mt == 0ull || (mt & 15ull) != 0ull || (of & 15ull) != 0ull ||
+                    of > (unsigned long long) stride || by > (unsigned long long) stride - of ||
+                    ((by + 15ull) >> 4) > 0x3fffffffull) {
+                    q_valid = false;
+                    break;
+                }
+                uint8_t* const dst_base = (s_bank == 0u ? bank0 : bank1) + (size_t) q * stride;
+                ahead_copy_mat((const uint4*) mt, (uint4*) (dst_base + (size_t) of), (unsigned) ((by + 15ull) >> 4),
+                               j0, step);
+            }
+
+            if (tid == 0) s_bar_gen = s_bar_gen + 1u;
+            __syncthreads();
+            volatile unsigned* pub = q_valid ? &vp->slot[s_bank].ready_mask : nullptr;
+            const unsigned mask = (1u << (q + 1u)) - 1u;
+            if (!ahead_barrier_pub(df, adflag, s_bar_gen, s_deadline, pub, mask, s_bar_res)) {
+                if (tid == 0) {
+                    vp->timed_out = 1u;
+                    __threadfence_system();
+                }
+                return;
+            }
+            if (blockIdx.x == 0 && tid == 0 && q_valid) vp->gpu_landed = vp->gpu_landed + 1ull;
+            if (!q_valid) break;
+        }
+
+        if (blockIdx.x == 0 && tid == 0) {
+            const unsigned long long tc1 = pull_clock();
+            if (tc1 > s_t_copy0) vp->gpu_copy_ns = vp->gpu_copy_ns + (tc1 - s_t_copy0);
+            vp->slot[s_bank].done_gen = s_gen;
+            __threadfence_system();
+        }
+    }
+
+    // One-way exit arrival: no block reads adflag[0..7] again after atomicAdd, so the last arriving block safely resets
+    // [0..7] to 0 before publishing exited_win (if any block timed out earlier, atomicAdd < gridDim.x - 1 skips reset).
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        if (atomicAdd(&adflag[kAheadBarCnt], 1u) == gridDim.x - 1u) {
+            for (int i = 0; i < 8; ++i) df[i] = 0u;
+            __threadfence_system();
+            vp->exited_win = win_id;
+            __threadfence_system();
+        }
+    }
+}
+
+/// Launch `stream_prefetch_kernel` once per decode window on `cs` (never `raw_launch` / `pdl_launch`; outside graph
+/// capture).  Opts into `cudaSharedmemCarveoutMaxShared` once per device so prefetch SMs do not lock out `ST=64`/TC.
+inline void stream_prefetch_launch(AheadPull* ap_dev, unsigned win_id, unsigned* adflag, uint8_t* bank0, uint8_t* bank1,
+                                   size_t stride, const volatile unsigned* gate_flag, unsigned long long timeout_ns,
+                                   int blocks, cudaStream_t cs) {
+    if (ap_dev == nullptr || adflag == nullptr || bank0 == nullptr || bank1 == nullptr || stride == 0 || blocks < 1 ||
+        cs == nullptr)
+        return;
+#if !defined(MAYA_USE_HIP)
+    static std::atomic<uint64_t> carved{0};
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    int dev = 0;
+    if (cudaStreamIsCapturing(cs, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone &&
+        cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+        const uint64_t bit = 1ull << (unsigned) dev;
+        if ((carved.load(std::memory_order_acquire) & bit) == 0ull) {
+            if (cudaFuncSetAttribute(stream_prefetch_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared) != cudaSuccess)
+                (void) cudaGetLastError();
+            carved.fetch_or(bit, std::memory_order_release);
+        }
+    } else {
+        (void) cudaGetLastError();
+    }
+#endif
+    stream_prefetch_kernel<<<blocks, kAheadThreads, 0, cs>>>(ap_dev, win_id, adflag, bank0, bank1, stride, gate_flag,
+                                                             timeout_ns);
+}
 
 struct AheadItem {
     int expert = -1;

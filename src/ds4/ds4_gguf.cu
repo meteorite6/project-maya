@@ -2459,4 +2459,50 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
     check("set_down");
 }
 
+#if !defined(MAYA_USE_HIP)
+template <int NC>
+static void warm_gg_nc(cudaStream_t s, bool tc) {
+    auto ld = [](auto k) {
+        cudaFuncAttributes fa{};
+        (void) cudaFuncGetAttributes(&fa, k);
+    };
+    if (tc) {
+        q8_tc_carve<q8_mv_tc_kernel<NC, 1, 2, 32>>(s);
+        q8_tc_carve<q8_mv_tc_kernel<NC, 2, 2, 16>>(s);
+    }
+    ld(q8_mv_kernel<NC, true>);
+    ld(q8_mv_kernel<NC, false>);
+    ld(bf16_mv_rows_kernel<NC, 2>);
+    ld(bf16_mv_rows_kernel<NC, 4>);
+    ld(bf16_mv_kernel<NC, true>);
+    ld(bf16_mv_kernel<NC, false>);
+}
+#endif
+
+void warmup_decode(cudaStream_t s) {
+#if !defined(MAYA_USE_HIP)
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return;
+    }
+    const bool tc = q8_tc_dev();
+    warm_gg_nc<1>(s, tc);
+    warm_gg_nc<2>(s, tc);
+    warm_gg_nc<4>(s, tc);
+    warm_gg_nc<8>(s, tc);
+    warm_gg_nc<16>(s, tc);
+    cudaFuncAttributes fa{};
+    if (tc) {
+        (void) cudaFuncGetAttributes(&fa, bf16_tc_kernel<1>);
+        (void) cudaFuncGetAttributes(&fa, bf16_tc_kernel<2>);
+    }
+    (void) cudaFuncGetAttributes(&fa, q8_quant_kernel);
+    (void) cudaFuncGetAttributes(&fa, q8_quant_jobs_kernel);
+    (void) cudaGetLastError();
+#else
+    (void) s;
+#endif
+}
+
 }  // namespace maya::ds4::gguf

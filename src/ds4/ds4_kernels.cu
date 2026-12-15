@@ -6234,7 +6234,7 @@ void hc_msn(const HcMsn& a, cudaStream_t s, int T) {
     if (T <= 0) return;
     static const bool msn256 = [] {
         const char* e = std::getenv("DS4_HC_MSN_256");
-        return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+        return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
     }();
     if (msn256 && a.f.hc == 4 && a.f.dim <= 8 * 1024 && (a.f.dim & 3) == 0 && a.n_mix > 0 && a.n_mix <= 32 &&
         (a.f.q == nullptr || (a.f.dim & 31) == 0))
@@ -6510,6 +6510,83 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
     pdl_launch(compress_kernel, 1, 512, 0, s, kv, score, kv_state, score_state, ratio, p0, T, d, w, eps, latent);
 }
 
+static int index_tc_env() {
+    static const int v = [] {
+        const char* e = std::getenv("DS4_INDEX_TC");
+        return e == nullptr ? -1 : std::atoi(e) != 0 ? 1 : 0;
+    }();
+    return v;
+}
+static std::atomic<uint64_t> g_idx_opted{0}, g_idx_capable{0};   // (capable: cc 8.0+ CUDA, gfx11/12 HIP)
+static int g_idx_sms[64] = {};
+static void index_score_tc_optin(int dev, cudaStream_t s) {
+    if (dev < 0 || dev >= 64 || (g_idx_opted.load(std::memory_order_acquire) >> dev & 1u)) return;
+#if !defined(MAYA_USE_HIP)
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return;
+    }
+    int major = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    if (major >= 8) {
+        auto set_idx = [](auto kern, size_t smem) {
+            (void) cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+            (void) cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared);
+        };
+        set_idx(index_score_tc_kernel<1>, index_tc_smem<1>());
+        set_idx(index_score_tc_kernel<2>, index_tc_smem<2>());
+        set_idx(index_score_tc_kernel<3>, index_tc_smem<3>());
+        set_idx(index_score_tc_kernel<4>, index_tc_smem<4>());
+        set_idx(index_score_tc_kernel<5>, index_tc_smem<5>());
+        set_idx(index_score_tc_kernel<6>, index_tc_smem<6>());
+        (void) cudaGetLastError();
+        g_idx_capable.fetch_or(1ull << dev, std::memory_order_relaxed);
+        std::fprintf(stderr, "ds4: CUDA%d indexer scores on int8 tensor cores (DS4_INDEX_TC=1)\n", dev);
+    } else {
+        std::fprintf(stderr, "ds4: CUDA%d indexer scores on CUDA cores (DS4_INDEX_TC=1 needs compute capability 8.0+)\n", dev);
+    }
+#else
+    (void) s;
+    cudaDeviceProp p{};   // (RDNA 3/4: the same kernel on its WMMAs - its shared memory below 64 KB, no attribute)
+    // (RDNA 4 / gfx12: opt-in, DS4_INDEX_TC_GFX12=1 - its own _gfx12 WMMA path; off it keeps the portable kernel)
+    const char* g12 = std::getenv("DS4_INDEX_TC_GFX12");
+    const bool gfx12_on = g12 && std::atoi(g12) == 1;
+    if (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+        (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 || (gfx12_on && std::strncmp(p.gcnArchName, "gfx12", 5) == 0))) {
+        g_idx_capable.fetch_or(1ull << dev, std::memory_order_relaxed);
+        std::fprintf(stderr, "ds4: GPU%d (%s) the indexer's scores on the WMMAs (%s; DS4_INDEX_TC=0: off)\n", dev,
+                     p.gcnArchName, std::strncmp(p.gcnArchName, "gfx12", 5) == 0 ? "DS4_INDEX_TC_GFX12=1"
+                     : index_tc_env() == 1 ? "DS4_INDEX_TC=1" : "the default on RDNA 3");
+    }
+#endif
+    cudaDeviceGetAttribute(&g_idx_sms[dev], cudaDevAttrMultiProcessorCount, dev);
+    g_idx_opted.fetch_or(1ull << dev, std::memory_order_release);
+}
+static int topk_merge_optin(int dev, cudaStream_t s) {
+    static std::atomic<int> merge_cap[64];   // (each device's cap, its shared memory opted in; 0: not yet)
+    const int di = dev & 63;
+    int cap = merge_cap[di].load(std::memory_order_relaxed);
+    if (cap != 0) return cap;
+    int optin = 0;
+    cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    cap = std::max(1024, std::min(kMergeCap, (optin - 4096) / 8)) & ~31;
+#if !defined(MAYA_USE_HIP)
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return cap;
+    }
+#else
+    (void) s;
+#endif
+    (void) cudaFuncSetAttribute(topk_merge_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, cap * 8);
+    (void) cudaGetLastError();
+    merge_cap[di].store(cap, std::memory_order_relaxed);
+    return cap;
+}
+
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
                  int kfmt, bool tc) {
@@ -6526,63 +6603,20 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
     // HIP: on by default on gfx11 (RDNA 3; gfx12 / RDNA 4 opt-in with DS4_INDEX_TC_GFX12=1; other archs keep the CUDA
     // cores' kernel), DS4_INDEX_TC=0 turns it off.
     // CUDA: opt-in, DS4_INDEX_TC=1 (compute capability 8.0+).
-    static const int tc_env = [] {
-        const char* e = std::getenv("DS4_INDEX_TC");
-        return e == nullptr ? -1 : std::atoi(e) != 0 ? 1 : 0;
-    }();
+    const int tc_env = index_tc_env();
 #if defined(MAYA_USE_HIP)
-    static const bool tc_ok = tc_env != 0;
+    const bool tc_ok = tc_env != 0;
     if (tc_env == 0 && tc && kfmt == kKvFp4p) {
         static std::atomic<bool> said{false};
         if (!said.exchange(true)) std::fprintf(stderr, "ds4: the indexer's scores on the CUDA cores' kernel (DS4_INDEX_TC=0)\n");
     }
 #else
-    static const bool tc_ok = tc_env == 1;
+    const bool tc_ok = tc_env == 1;
 #endif
     if (tc && tc_ok && kfmt == kKvFp4p) {   // (the tensor cores: a block a tile, looping, ~2 blocks an SM)
-        static std::atomic<uint64_t> opted{0}, capable{0};   // (capable: compute capability 8.0+, CUDA - mma's int8; gfx11)
-        static int sms[64] = {};
         int dev = 0;
         cudaGetDevice(&dev);
-        if (!(opted.load(std::memory_order_relaxed) >> dev & 1u)) {
-            int major = 0;
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-#if !defined(MAYA_USE_HIP)
-            if (major >= 8) {
-                auto set_idx = [](auto kern, size_t smem) {
-                    (void) cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-                    (void) cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                                cudaSharedmemCarveoutMaxShared);
-                };
-                set_idx(index_score_tc_kernel<1>, index_tc_smem<1>());
-                set_idx(index_score_tc_kernel<2>, index_tc_smem<2>());
-                set_idx(index_score_tc_kernel<3>, index_tc_smem<3>());
-                set_idx(index_score_tc_kernel<4>, index_tc_smem<4>());
-                set_idx(index_score_tc_kernel<5>, index_tc_smem<5>());
-                set_idx(index_score_tc_kernel<6>, index_tc_smem<6>());
-                (void) cudaGetLastError();
-                capable.fetch_or(1ull << dev);
-                std::fprintf(stderr, "ds4: CUDA%d indexer scores on int8 tensor cores (DS4_INDEX_TC=1)\n", dev);
-            } else {
-                std::fprintf(stderr, "ds4: CUDA%d indexer scores on CUDA cores (DS4_INDEX_TC=1 needs compute capability 8.0+)\n", dev);
-            }
-#else
-            (void) major;
-            cudaDeviceProp p{};   // (RDNA 3/4: the same kernel on its WMMAs - its shared memory below 64 KB, no attribute)
-            // (RDNA 4 / gfx12: opt-in, DS4_INDEX_TC_GFX12=1 - its own _gfx12 WMMA path; off it keeps the portable kernel)
-            const char* g12 = std::getenv("DS4_INDEX_TC_GFX12");
-            const bool gfx12_on = g12 && std::atoi(g12) == 1;
-            if (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 || (gfx12_on && std::strncmp(p.gcnArchName, "gfx12", 5) == 0))) {
-                capable.fetch_or(1ull << dev);
-                std::fprintf(stderr, "ds4: GPU%d (%s) the indexer's scores on the WMMAs (%s; DS4_INDEX_TC=0: off)\n", dev,
-                             p.gcnArchName, std::strncmp(p.gcnArchName, "gfx12", 5) == 0 ? "DS4_INDEX_TC_GFX12=1"
-                             : tc_env == 1 ? "DS4_INDEX_TC=1" : "the default on RDNA 3");
-            }
-#endif
-            cudaDeviceGetAttribute(&sms[dev & 63], cudaDevAttrMultiProcessorCount, dev);
-            opted.fetch_or(1ull << dev);
-        }
+        index_score_tc_optin(dev, s);
         // queries a block: 1 with candidates (each its own rows); else a decode window's all (up to 6), a slab's 4
 #if defined(MAYA_USE_HIP)
         // (RDNA 3: a window of 5 or 6 queries in one block - 10 or 12 head tiles' accumulators a lane - ties or loses to
@@ -6595,9 +6629,10 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
         }();
         const int qt = cand != nullptr ? 1 : (T <= max_qt ? T : std::min(4, max_qt));
 #endif
-        if (capable.load(std::memory_order_relaxed) >> dev & 1u) {   // (else the CUDA cores' kernel below)
+        if (dev >= 0 && dev < 64 && (g_idx_opted.load(std::memory_order_acquire) >> dev & 1u) &&
+            (g_idx_capable.load(std::memory_order_relaxed) >> dev & 1u)) {   // (else the CUDA cores' kernel below)
             const int qg = (T + qt - 1) / qt, ntiles = (n + 127) / 128;
-            const int gx = std::max(1, std::min(ntiles, 2 * sms[dev & 63] / qg));
+            const int gx = std::max(1, std::min(ntiles, 2 * g_idx_sms[dev] / qg));
             const uint8_t* kp = (const uint8_t*) k;
             switch (qt) {
             case 1: index_tc_launch<1>(gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
@@ -6717,17 +6752,9 @@ void topk(const float* vals, long long stride, int T, const Rows& r, const int* 
             const int seg_sz = nmax < kTopkSegMin ? std::max(4096, 2 * std::max(1, kmax)) : kTopkSeg;
             const int P = std::min(sc->P, std::max(2, (nmax + seg_sz - 1) / seg_sz));
             pdl_launch(topk_seg_kernel, dim3(P, T), 1024, 0, s, vals, stride, r, P, sc->K, sc->val, sc->idx, sc->cnt, sc->kth);
-            static std::atomic<int> merge_cap[64];   // (each device's cap, its shared memory opted in; 0: not yet)
             int dev = 0;
             cudaGetDevice(&dev);
-            int cap = merge_cap[dev & 63].load(std::memory_order_relaxed);
-            if (cap == 0) {
-                int optin = 0;
-                cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-                cap = std::max(1024, std::min(kMergeCap, (optin - 4096) / 8)) & ~31;
-                cudaFuncSetAttribute(topk_merge_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, cap * 8);
-                merge_cap[dev & 63].store(cap, std::memory_order_relaxed);
-            }
+            const int cap = topk_merge_optin(dev, s);
             pdl_launch(topk_merge_kernel, T, 1024, (size_t) cap * 8, s, r, P, sc->K, sc->val, sc->idx, sc->cnt, sc->kth, cand,
                        cand_stride, blk, out, out_stride, cap);
             return;
@@ -7981,6 +8008,72 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
         if (p1 > p0)
             pdl_launch(ar_from16_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(p1 - p0, kThreads))), kThreads, 0, s, (float4*) x, hsum, p1, p1, p1, p0);
     }
+}
+
+#if !defined(MAYA_USE_HIP)
+template <int G, bool kFin>
+static void warm_sparse_g(cudaStream_t s) {
+    constexpr int kSm64 = kAttTile * 512 * (int) sizeof(uint16_t);
+    (void) k_optin_smem<sparse_attn_contig_g_kernel<G, kFin, kAttTile>>(s, kSm64);
+    k_max_shared<sparse_attn_contig_g_kernel<G, kFin, kStage>>(s);
+}
+#endif
+
+void warmup_decode(cudaStream_t s) {
+#if !defined(MAYA_USE_HIP)
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return;
+    }
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return;
+    }
+    warm_sparse_g<2, false>(s);
+    warm_sparse_g<2, true>(s);
+    warm_sparse_g<4, false>(s);
+    warm_sparse_g<4, true>(s);
+    warm_sparse_g<8, false>(s);
+    warm_sparse_g<8, true>(s);
+    k_max_shared<gemv_f32_pair_rows_kernel<float>>(s);
+    k_max_shared<gemv_f32_pair_rows_kernel<uint16_t>>(s);
+    k_max_shared<gemv_f32_rows_kernel<float>>(s);
+    k_max_shared<gemv_f32_rows_kernel<uint16_t>>(s);
+    (void) topk_merge_optin(dev, s);
+    if (index_tc_env() == 1) index_score_tc_optin(dev, s);
+    auto ld = [](auto k) {
+        cudaFuncAttributes fa{};
+        (void) cudaFuncGetAttributes(&fa, k);
+    };
+    ld(gemv_f32_pair_win_kernel<float, 2>);
+    ld(gemv_f32_pair_win_kernel<float, 3>);
+    ld(gemv_f32_pair_win_kernel<float, 4>);
+    ld(gemv_f32_pair_win_kernel<float, 5>);
+    ld(gemv_f32_pair_win_kernel<float, 6>);
+    ld(gemv_f32_pair_win_kernel<float, 8>);
+    ld(gemv_f32_pair_kernel<float>);
+    ld(gemv_f32_pair_tok_kernel<float>);
+    ld(gemv_f32_kernel<float>);
+    ld(route_pair_kernel);
+    ld(publish_kernel);
+    ld(route_publish_kernel);
+    ld(hc_msn_kernel);
+    ld(hc_msn_256_kernel);
+    ld(hc_post_kernel);
+    ld(swiglu_q8_kernel);
+    ld(topk_seg_kernel);
+    ld(topk_kernel);
+    ld(block_max_kernel);
+    ld(engram_dequant_tok_kernel);
+    ld(compress_kernel);
+    ld(index_score_kernel<128, kKvFp4p>);
+    ld(index_score_kernel<128, kKvBf16>);
+    (void) cudaGetLastError();
+#else
+    (void) s;
+#endif
 }
 
 }  // namespace maya::ds4
