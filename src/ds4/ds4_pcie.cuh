@@ -18,6 +18,15 @@
 #if defined(_MSC_VER) && !defined(__CUDA_ARCH__)
 #include <intrin.h>
 #endif
+#if defined(_WIN32) && !defined(__CUDA_ARCH__)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "ds4_pdl.cuh"   // (raw_launch / the graphs hook: the lane's pulls journal like every launch)
 
@@ -273,8 +282,16 @@ struct AheadHit {
     int expert = -1;
     unsigned long long dev_ptr = 0ull;
 };
+struct AheadCfg {
+    int flush_mode = 1;   // DS4_PCIE_AHEAD_FLUSH: 1 = cudaStreamQuery after q==0 & end, 2 = end-only, 0 = none
+    int prio = 1;         // DS4_PCIE_AHEAD_PRIO (_WIN32): 0 = NORMAL, 1 = ABOVE_NORMAL, 2 = HIGHEST
+    int spin_us = 5000;   // DS4_PCIE_AHEAD_SPIN_US: active host_pause() idle spin before cv_.wait (0 = sleep immediately)
+};
 struct AheadStats {
-    uint64_t submitted = 0, issued = 0, landed = 0, dropped = 0, failed = 0;
+    uint64_t submitted = 0, issued = 0, landed = 0, dropped = 0, failed = 0;   // expert items
+    uint64_t jobs_sub = 0, jobs_pop = 0, jobs_iss = 0;                         // job counts
+    uint64_t drop_pend = 0, drop_gate = 0, drop_mid = 0;                       // expert items; sum == dropped
+    uint64_t wake_ns = 0, gate_ns = 0, issue_ns = 0, poll_ns = 0, sync_ns = 0; // total ns across worker lifetime
 };
 
 /// Dedicated host Copy-Engine prefetcher for cross-layer `l+1` pinned-RAM experts into a ping-pong VRAM staging buffer
@@ -289,7 +306,7 @@ public:
     ~AheadPrefetcher() { stop(); }
 
     bool start(int dev_id, cudaStream_t stream, uint8_t* bank_vram[kAheadBanks], size_t stride, int slots,
-               std::function<void(int)> unpin_fn) {
+               std::function<void(int)> unpin_fn, const AheadCfg& cfg = AheadCfg{}) {
         stop();
         if (stream == nullptr || bank_vram == nullptr || bank_vram[0] == nullptr || bank_vram[1] == nullptr ||
             stride == 0 || slots < 1 || slots > kAheadMax)
@@ -298,15 +315,20 @@ public:
             (void) cudaGetLastError();
             return false;
         }
-        for (int q = 0; q < slots; ++q) {
-            if (cudaEventCreateWithFlags(&ev_[q], cudaEventDisableTiming) != cudaSuccess) {
-                (void) cudaGetLastError();
-                for (int u = 0; u < q; ++u) {
-                    (void) cudaEventDestroy(ev_[u]);
-                    ev_[u] = nullptr;
+        for (int b = 0; b < kAheadBanks; ++b) {
+            for (int q = 0; q < slots; ++q) {
+                if (cudaEventCreateWithFlags(&ev_[b][q], cudaEventDisableTiming) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    for (int ub = 0; ub <= b; ++ub) {
+                        const int uq_end = ub < b ? slots : q;
+                        for (int uq = 0; uq < uq_end; ++uq) {
+                            (void) cudaEventDestroy(ev_[ub][uq]);
+                            ev_[ub][uq] = nullptr;
+                        }
+                    }
+                    (void) cudaGetLastError();
+                    return false;
                 }
-                (void) cudaGetLastError();
-                return false;
             }
         }
         dev_id_ = dev_id;
@@ -315,20 +337,33 @@ public:
         bank_vram_[1] = bank_vram[1];
         stride_ = stride;
         slots_ = slots;
+        flush_mode_ = std::max(0, std::min(cfg.flush_mode, 2));
+        prio_ = std::max(0, std::min(cfg.prio, 2));
+        spin_us_ = std::max(0, std::min(cfg.spin_us, 100000));
         unpin_ = std::move(unpin_fn);
         quit_ = false;
         has_pend_ = false;
         busy_ = false;
+        retire_busy_ = false;
         drain_req_ = false;
+        sleeping_ = false;
         epoch_ = 0;
+        pend_gen_ = 0;
+        pend_ts_ns_ = 0;
+        seen_pend_seq_ = 0;
         quit_atomic_.store(false, std::memory_order_relaxed);
+        drain_atomic_.store(false, std::memory_order_relaxed);
         epoch_atomic_.store(0, std::memory_order_relaxed);
+        pend_seq_.store(0, std::memory_order_relaxed);
         for (int b = 0; b < kAheadBanks; ++b) {
             cur_gen_[b].store(0, std::memory_order_relaxed);
+            retire_head_[b] = 0;
+            retire_cnt_[b] = 0;
             for (int q = 0; q < kAheadMax; ++q) {
                 meta_[b][q].layer = -1;
                 meta_[b][q].expert = -1;
                 meta_[b][q].ready_gen.store(0, std::memory_order_relaxed);
+                retire_[b][q] = {};
             }
         }
         submitted_.store(0, std::memory_order_relaxed);
@@ -336,6 +371,17 @@ public:
         landed_.store(0, std::memory_order_relaxed);
         dropped_.store(0, std::memory_order_relaxed);
         failed_.store(0, std::memory_order_relaxed);
+        jobs_sub_.store(0, std::memory_order_relaxed);
+        jobs_pop_.store(0, std::memory_order_relaxed);
+        jobs_iss_.store(0, std::memory_order_relaxed);
+        drop_pend_.store(0, std::memory_order_relaxed);
+        drop_gate_.store(0, std::memory_order_relaxed);
+        drop_mid_.store(0, std::memory_order_relaxed);
+        wake_ns_.store(0, std::memory_order_relaxed);
+        gate_ns_.store(0, std::memory_order_relaxed);
+        issue_ns_.store(0, std::memory_order_relaxed);
+        poll_ns_.store(0, std::memory_order_relaxed);
+        sync_ns_.store(0, std::memory_order_relaxed);
         active_.store(true, std::memory_order_release);
         th_ = std::thread([this] { worker(); });
         return true;
@@ -351,6 +397,7 @@ public:
             quit_atomic_.store(true, std::memory_order_release);
             const uint64_t g = ++epoch_;
             epoch_atomic_.store(g, std::memory_order_release);
+            pend_seq_.store(pend_seq_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
             for (int b = 0; b < kAheadBanks; ++b) cur_gen_[b].store(0, std::memory_order_release);
             if (has_pend_) {
                 old_pend = pend_;
@@ -362,15 +409,17 @@ public:
         cv_.notify_all();
         drain_cv_.notify_all();
         if (had_pend) {
-            dropped_.fetch_add((uint64_t) old_pend.n, std::memory_order_relaxed);
+            add_drop(drop_pend_, (uint64_t) old_pend.n);
             unpin_job(old_pend, 0);
         }
         if (th_.joinable()) th_.join();
         if (cudaSetDevice(dev_id_) == cudaSuccess) {
-            for (int q = 0; q < kAheadMax; ++q) {
-                if (ev_[q] != nullptr) {
-                    (void) cudaEventDestroy(ev_[q]);
-                    ev_[q] = nullptr;
+            for (int b = 0; b < kAheadBanks; ++b) {
+                for (int q = 0; q < kAheadMax; ++q) {
+                    if (ev_[b][q] != nullptr) {
+                        (void) cudaEventDestroy(ev_[b][q]);
+                        ev_[b][q] = nullptr;
+                    }
                 }
             }
         }
@@ -384,18 +433,23 @@ public:
 
     bool active() const { return active_.load(std::memory_order_acquire); }
     int slots() const { return slots_; }
+    int flush_mode() const { return flush_mode_; }
+    int prio() const { return prio_; }
+    int spin_us() const { return spin_us_; }
 
     /// Enqueue `job` (called from `serve_lane`; zero CUDA calls).  Supersedes any un-issued pending job.
     uint64_t submit(const AheadJob& job) {
         const int lim = std::max(0, std::min(job.n, kAheadMax));
         if (!active() || job.bank < 0 || job.bank >= kAheadBanks || lim == 0) {
             for (int q = 0; q < lim; ++q) unpin_one(job.items[q].sto);
-            if (lim > 0) dropped_.fetch_add((uint64_t) lim, std::memory_order_relaxed);
+            if (lim > 0) add_drop(drop_pend_, (uint64_t) lim);
             return 0;
         }
         const int keep = std::min(lim, slots_);
+        const uint64_t ts = now_ns();
         AheadJob old_pend{};
         bool had_pend = false;
+        bool need_notify = false;
         uint64_t gen = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -414,18 +468,22 @@ public:
                 pend_ = job;
                 pend_.n = keep;
                 pend_gen_ = gen;
+                pend_ts_ns_ = ts;
                 has_pend_ = true;
+                pend_seq_.store(pend_seq_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+                need_notify = sleeping_;
                 submitted_.fetch_add((uint64_t) keep, std::memory_order_relaxed);
+                jobs_sub_.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        if (gen != 0) cv_.notify_one();
+        if (need_notify) cv_.notify_one();
         if (had_pend) {
-            dropped_.fetch_add((uint64_t) old_pend.n, std::memory_order_relaxed);
+            add_drop(drop_pend_, (uint64_t) old_pend.n);
             unpin_job(old_pend, 0);
         }
         if (gen != 0 && lim > keep) {
             for (int q = keep; q < lim; ++q) unpin_one(job.items[q].sto);
-            dropped_.fetch_add((uint64_t) (lim - keep), std::memory_order_relaxed);
+            add_drop(drop_pend_, (uint64_t) (lim - keep));
         }
         return gen;
     }
@@ -448,7 +506,8 @@ public:
         return found;
     }
 
-    /// Cancel any pending job, wait for any in-flight CE copy to finish and unpin its slots, and invalidate both banks.
+    /// Cancel any pending job, wait for any in-flight CE copy (including retired tails) to finish and unpin its slots,
+    /// and invalidate both banks.
     void drain() {
         if (!active()) return;
         AheadJob old_pend{};
@@ -464,15 +523,18 @@ public:
             epoch_atomic_.store(g, std::memory_order_release);
             for (int b = 0; b < kAheadBanks; ++b) cur_gen_[b].store(0, std::memory_order_release);
             drain_req_ = true;
+            drain_atomic_.store(true, std::memory_order_release);
+            pend_seq_.store(pend_seq_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
         }
         cv_.notify_one();
         if (had_pend) {
-            dropped_.fetch_add((uint64_t) old_pend.n, std::memory_order_relaxed);
+            add_drop(drop_pend_, (uint64_t) old_pend.n);
             unpin_job(old_pend, 0);
         }
         std::unique_lock<std::mutex> lk(mu_);
-        drain_cv_.wait(lk, [&] { return quit_ || (!busy_ && !has_pend_); });
+        drain_cv_.wait(lk, [&] { return quit_ || (!busy_ && !has_pend_ && !retire_busy_); });
         drain_req_ = false;
+        drain_atomic_.store(false, std::memory_order_release);
     }
 
     AheadStats stats() const {
@@ -482,6 +544,17 @@ public:
         s.landed = landed_.load(std::memory_order_relaxed);
         s.dropped = dropped_.load(std::memory_order_relaxed);
         s.failed = failed_.load(std::memory_order_relaxed);
+        s.jobs_sub = jobs_sub_.load(std::memory_order_relaxed);
+        s.jobs_pop = jobs_pop_.load(std::memory_order_relaxed);
+        s.jobs_iss = jobs_iss_.load(std::memory_order_relaxed);
+        s.drop_pend = drop_pend_.load(std::memory_order_relaxed);
+        s.drop_gate = drop_gate_.load(std::memory_order_relaxed);
+        s.drop_mid = drop_mid_.load(std::memory_order_relaxed);
+        s.wake_ns = wake_ns_.load(std::memory_order_relaxed);
+        s.gate_ns = gate_ns_.load(std::memory_order_relaxed);
+        s.issue_ns = issue_ns_.load(std::memory_order_relaxed);
+        s.poll_ns = poll_ns_.load(std::memory_order_relaxed);
+        s.sync_ns = sync_ns_.load(std::memory_order_relaxed);
         return s;
     }
 
@@ -490,6 +563,10 @@ private:
         int layer = -1;
         int expert = -1;
         std::atomic<uint64_t> ready_gen{0};
+    };
+    struct RetireItem {
+        cudaEvent_t ev = nullptr;
+        int sto = -1;
     };
 
     static void host_pause() {
@@ -501,74 +578,269 @@ private:
 #endif
 #endif
     }
+    static uint64_t now_ns() {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+    void set_worker_prio() const {
+#if defined(_WIN32) && !defined(__CUDA_ARCH__)
+        if (prio_ == 1) (void) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        else if (prio_ >= 2) (void) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#endif
+    }
+    void add_drop(std::atomic<uint64_t>& bucket, uint64_t n) {
+        if (n == 0) return;
+        bucket.fetch_add(n, std::memory_order_relaxed);
+        dropped_.fetch_add(n, std::memory_order_relaxed);
+    }
+    void flush_stream() const {
+        const cudaError_t qs = cudaStreamQuery(stream_);
+        if (qs != cudaSuccess && qs != cudaErrorNotReady) (void) cudaGetLastError();
+    }
     void unpin_one(int sto) const {
         if (sto >= 0 && unpin_) unpin_(sto);
     }
     void unpin_job(const AheadJob& j, int from) const {
         for (int q = from; q < j.n; ++q) unpin_one(j.items[q].sto);
     }
-    void finish_job() {
+    bool retire_empty_all() const { return retire_cnt_[0] == 0 && retire_cnt_[1] == 0; }
+    void push_retire(int b, cudaEvent_t ev, int sto) {
+        const int idx = retire_head_[b] + retire_cnt_[b];
+        if (idx < kAheadMax) {
+            retire_[b][idx] = {ev, sto};
+            ++retire_cnt_[b];
+            return;
+        }
+        // Unreachable while wait_retire_bank_for_job empties bank b before issue; preserve pin-safety if ever hit.
+        const uint64_t st0 = now_ns();
+        if (ev != nullptr && cudaEventSynchronize(ev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            failed_.fetch_add(1, std::memory_order_relaxed);
+        }
+        const uint64_t st1 = now_ns();
+        if (st1 > st0) sync_ns_.fetch_add(st1 - st0, std::memory_order_relaxed);
+        unpin_one(sto);
+    }
+    void poll_retire_bank(int b) {
+        while (retire_cnt_[b] > 0) {
+            const RetireItem& ri = retire_[b][retire_head_[b]];
+            if (ri.ev != nullptr) {
+                const cudaError_t st = cudaEventQuery(ri.ev);
+                if (st == cudaErrorNotReady) break;
+                if (st != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    failed_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            unpin_one(ri.sto);
+            retire_[b][retire_head_[b]] = {};
+            ++retire_head_[b];
+            --retire_cnt_[b];
+        }
+        if (retire_cnt_[b] == 0) retire_head_[b] = 0;
+    }
+    void poll_retire_all() {
+        for (int b = 0; b < kAheadBanks; ++b)
+            if (retire_cnt_[b] > 0) poll_retire_bank(b);
+    }
+    void sync_retire_bank(int b) {
+        if (retire_cnt_[b] == 0) return;
+        poll_retire_bank(b);
+        if (retire_cnt_[b] == 0) return;
+        const int last = retire_head_[b] + retire_cnt_[b] - 1;
+        const uint64_t st0 = now_ns();
+        if (retire_[b][last].ev != nullptr && cudaEventSynchronize(retire_[b][last].ev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            failed_.fetch_add(1, std::memory_order_relaxed);
+        }
+        const uint64_t st1 = now_ns();
+        if (st1 > st0) sync_ns_.fetch_add(st1 - st0, std::memory_order_relaxed);
+        for (int i = 0; i < retire_cnt_[b]; ++i) {
+            unpin_one(retire_[b][retire_head_[b] + i].sto);
+            retire_[b][retire_head_[b] + i] = {};
+        }
+        retire_head_[b] = 0;
+        retire_cnt_[b] = 0;
+    }
+    void sync_retire_all() {
+        for (int b = 0; b < kAheadBanks; ++b) sync_retire_bank(b);
+    }
+    bool wait_retire_bank_for_job(int b, uint64_t my_gen) {
+        if (retire_cnt_[b] == 0) return true;
+        poll_retire_bank(b);
+        if (retire_cnt_[b] == 0) return true;
+        const uint64_t st0 = now_ns();
+        while (retire_cnt_[b] > 0) {
+            if (quit_atomic_.load(std::memory_order_acquire) ||
+                drain_atomic_.load(std::memory_order_acquire) ||
+                epoch_atomic_.load(std::memory_order_acquire) != my_gen) {
+                const uint64_t st1 = now_ns();
+                if (st1 > st0) sync_ns_.fetch_add(st1 - st0, std::memory_order_relaxed);
+                return false;
+            }
+            for (int p = 0; p < 16; ++p) host_pause();
+            poll_retire_all();
+        }
+        const uint64_t st1 = now_ns();
+        if (st1 > st0) sync_ns_.fetch_add(st1 - st0, std::memory_order_relaxed);
+        return true;
+    }
+    bool finish_job() {
         bool wake = false;
+        bool draining = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             busy_ = false;
-            wake = drain_req_ && !has_pend_;
+            retire_busy_ = !retire_empty_all();
+            draining = drain_req_;
+            wake = drain_req_ && !has_pend_ && !retire_busy_;
         }
         if (wake) drain_cv_.notify_all();
+        return draining;
     }
 
     void worker() {
+        set_worker_prio();
         const bool dev_ok = cudaSetDevice(dev_id_) == cudaSuccess;
         if (!dev_ok) (void) cudaGetLastError();
+        bool allow_spin = false;
         for (;;) {
+            // Bounded host_pause() active spin while decoding is warm (lock-free pend_seq_ avoids contending with
+            // submit() on mu_ and eliminates Windows cv_.wait wakeup / OS quantum latency between layers).
+            if (allow_spin && spin_us_ > 0 &&
+                pend_seq_.load(std::memory_order_acquire) == seen_pend_seq_ &&
+                !quit_atomic_.load(std::memory_order_acquire) &&
+                !drain_atomic_.load(std::memory_order_acquire)) {
+                const uint64_t spin_end = now_ns() + (uint64_t) spin_us_ * 1000ull;
+                for (uint32_t it = 0;; ++it) {
+                    if (pend_seq_.load(std::memory_order_acquire) != seen_pend_seq_ ||
+                        quit_atomic_.load(std::memory_order_acquire) ||
+                        drain_atomic_.load(std::memory_order_acquire))
+                        break;
+                    if (!retire_empty_all() && (it & 0x3fu) == 0u) poll_retire_all();
+                    host_pause();
+                    if ((it & 0x3ffu) == 0x3ffu && now_ns() >= spin_end) break;
+                }
+            }
+            // Drain any deferred retirements before sleeping or answering drain()/stop() so no ExpertStore pin stays
+            // held across an idle gap; when a new job is already waiting, poll non-blockingly instead.
+            if (!retire_empty_all()) {
+                if (quit_atomic_.load(std::memory_order_acquire) ||
+                    drain_atomic_.load(std::memory_order_acquire) ||
+                    pend_seq_.load(std::memory_order_acquire) == seen_pend_seq_) {
+                    sync_retire_all();
+                } else {
+                    poll_retire_all();
+                }
+            }
             AheadJob j{};
             uint64_t my_gen = 0;
+            uint64_t sub_ts = 0;
+            bool need_sync_retire = false;
+            bool wake_drain = false;
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return quit_ || has_pend_; });
-                if (quit_ && !has_pend_) return;
-                j = pend_;
-                my_gen = pend_gen_;
-                has_pend_ = false;
-                busy_ = true;
+                retire_busy_ = !retire_empty_all();
+                if (quit_ && !has_pend_) break;
+                if (drain_req_ && !has_pend_) {
+                    if (retire_busy_) need_sync_retire = true;
+                    else wake_drain = true;
+                } else {
+                    if (!has_pend_) {
+                        sleeping_ = true;
+                        cv_.wait(lk, [&] { return quit_ || has_pend_ || (drain_req_ && retire_busy_); });
+                        sleeping_ = false;
+                    }
+                    if (quit_ && !has_pend_) break;
+                    if (has_pend_) {
+                        j = pend_;
+                        my_gen = pend_gen_;
+                        sub_ts = pend_ts_ns_;
+                        has_pend_ = false;
+                        busy_ = true;
+                        seen_pend_seq_ = pend_seq_.load(std::memory_order_relaxed);
+                    } else if (drain_req_ && retire_busy_) {
+                        need_sync_retire = true;
+                    }
+                }
             }
+            if (need_sync_retire || wake_drain) {
+                if (need_sync_retire) {
+                    sync_retire_all();
+                    std::lock_guard<std::mutex> lk(mu_);
+                    retire_busy_ = false;
+                    wake_drain = drain_req_ && !has_pend_;
+                }
+                if (wake_drain) drain_cv_.notify_all();
+                allow_spin = false;
+                std::unique_lock<std::mutex> lk(mu_);
+                if (!quit_ && !has_pend_) {
+                    sleeping_ = true;
+                    cv_.wait(lk, [&] { return quit_ || has_pend_ || (drain_req_ && retire_busy_); });
+                    sleeping_ = false;
+                }
+                continue;
+            }
+            if (my_gen == 0) continue;
+            const uint64_t pop_ts = now_ns();
+            jobs_pop_.fetch_add(1, std::memory_order_relaxed);
+            if (pop_ts > sub_ts) wake_ns_.fetch_add(pop_ts - sub_ts, std::memory_order_relaxed);
+            allow_spin = dev_ok;
             if (!dev_ok || quit_atomic_.load(std::memory_order_acquire) ||
+                drain_atomic_.load(std::memory_order_acquire) ||
                 epoch_atomic_.load(std::memory_order_acquire) != my_gen) {
-                dropped_.fetch_add((uint64_t) j.n, std::memory_order_relaxed);
+                add_drop(drop_pend_, (uint64_t) j.n);
                 unpin_job(j, 0);
-                finish_job();
+                if (finish_job()) allow_spin = false;
                 continue;
             }
             bool aborted = false;
             if (j.gate_done != nullptr) {
-                const auto gt0 = std::chrono::steady_clock::now();
-                for (int it = 0; *j.gate_done != j.gate_seq; ++it) {
+                const uint64_t gt0 = now_ns();
+                for (uint32_t it = 0; *j.gate_done != j.gate_seq; ++it) {
                     if (quit_atomic_.load(std::memory_order_acquire) ||
+                        drain_atomic_.load(std::memory_order_acquire) ||
                         epoch_atomic_.load(std::memory_order_acquire) != my_gen) {
                         aborted = true;
                         break;
                     }
-                    if ((it & 0xff) == 0xff &&
-                        std::chrono::steady_clock::now() - gt0 > std::chrono::milliseconds(20)) {
-                        aborted = true;
-                        break;
+                    if (!retire_empty_all() && (it & 0x3fu) == 0x3fu) poll_retire_all();
+                    if ((it & 0x3ffu) == 0x3ffu) {
+                        const uint64_t gtn = now_ns();
+                        if (gtn > gt0 && gtn - gt0 > 20000000ull) {
+                            aborted = true;
+                            break;
+                        }
                     }
-                    std::this_thread::yield();
+                    host_pause();
                 }
+                const uint64_t gt1 = now_ns();
+                if (gt1 > gt0) gate_ns_.fetch_add(gt1 - gt0, std::memory_order_relaxed);
             }
             if (aborted) {
-                dropped_.fetch_add((uint64_t) j.n, std::memory_order_relaxed);
+                add_drop(drop_gate_, (uint64_t) j.n);
                 unpin_job(j, 0);
-                finish_job();
+                if (finish_job()) allow_spin = false;
+                continue;
+            }
+            // Wait only if the *same* bank still has an unretired prior copy (and abort immediately if superseded).
+            if (!wait_retire_bank_for_job(j.bank, my_gen)) {
+                add_drop(drop_mid_, (uint64_t) j.n);
+                unpin_job(j, 0);
+                if (finish_job()) allow_spin = false;
                 continue;
             }
             int issued = 0;
             bool slot_ok[kAheadMax] = {};
             uint8_t* const bank_base = bank_vram_[j.bank];
+            const uint64_t it0 = now_ns();
+            uint64_t err_sync_ns = 0;
             for (int q = 0; q < j.n; ++q) {
                 if (quit_atomic_.load(std::memory_order_acquire) ||
+                    drain_atomic_.load(std::memory_order_acquire) ||
                     epoch_atomic_.load(std::memory_order_acquire) != my_gen) {
-                    dropped_.fetch_add((uint64_t) (j.n - q), std::memory_order_relaxed);
+                    add_drop(drop_mid_, (uint64_t) (j.n - q));
                     unpin_job(j, q);
                     break;
                 }
@@ -590,69 +862,97 @@ private:
                     if (!all_ok) failed_.fetch_add(1, std::memory_order_relaxed);
                     unpin_one(it.sto);
                     if (q + 1 < j.n) {
-                        dropped_.fetch_add((uint64_t) (j.n - (q + 1)), std::memory_order_relaxed);
+                        add_drop(drop_mid_, (uint64_t) (j.n - (q + 1)));
                         unpin_job(j, q + 1);
                     }
                     break;
                 }
-                if (cudaEventRecord(ev_[q], stream_) != cudaSuccess) {
+                if (cudaEventRecord(ev_[j.bank][q], stream_) != cudaSuccess) {
                     (void) cudaGetLastError();
+                    const uint64_t es0 = now_ns();
                     (void) cudaStreamSynchronize(stream_);
                     (void) cudaGetLastError();
+                    const uint64_t es1 = now_ns();
+                    if (es1 > es0) {
+                        err_sync_ns += es1 - es0;
+                        sync_ns_.fetch_add(es1 - es0, std::memory_order_relaxed);
+                    }
                     failed_.fetch_add(1, std::memory_order_relaxed);
                     unpin_one(it.sto);
                     if (q + 1 < j.n) {
-                        dropped_.fetch_add((uint64_t) (j.n - (q + 1)), std::memory_order_relaxed);
+                        add_drop(drop_mid_, (uint64_t) (j.n - (q + 1)));
                         unpin_job(j, q + 1);
                     }
                     break;
                 }
-                if (q == 0) (void) cudaStreamQuery(stream_);   // kick WDDM flush on first expert immediately
+                if (flush_mode_ == 1 && q == 0) flush_stream();   // kick WDDM flush on first expert immediately
                 slot_ok[q] = all_ok;
                 issued = q + 1;
                 issued_.fetch_add(1, std::memory_order_relaxed);
                 if (!all_ok) {
                     failed_.fetch_add(1, std::memory_order_relaxed);
                     if (q + 1 < j.n) {
-                        dropped_.fetch_add((uint64_t) (j.n - (q + 1)), std::memory_order_relaxed);
+                        add_drop(drop_mid_, (uint64_t) (j.n - (q + 1)));
                         unpin_job(j, q + 1);
                     }
                     break;
                 }
             }
-            if (issued > 1) (void) cudaStreamQuery(stream_);   // flush remaining queued H2D copies under WDDM
-            for (int q = 0; q < issued; ++q) {
-                cudaError_t st = cudaEventQuery(ev_[q]);
-                bool synced_tail = false;
-                while (st == cudaErrorNotReady) {
+            if ((flush_mode_ == 1 && issued > 1) || (flush_mode_ == 2 && issued > 0)) flush_stream();
+            const uint64_t it1 = now_ns();
+            if (it1 > it0 && it1 - it0 > err_sync_ns)
+                issue_ns_.fetch_add((it1 - it0) - err_sync_ns, std::memory_order_relaxed);
+            if (issued > 0) {
+                jobs_iss_.fetch_add(1, std::memory_order_relaxed);
+                const uint64_t pt0 = now_ns();
+                const int other = j.bank ^ 1;
+                for (int q = 0; q < issued; ++q) {
                     if (quit_atomic_.load(std::memory_order_acquire) ||
+                        drain_atomic_.load(std::memory_order_acquire) ||
                         epoch_atomic_.load(std::memory_order_acquire) != my_gen) {
-                        (void) cudaEventSynchronize(ev_[issued - 1]);
-                        (void) cudaGetLastError();
-                        for (int u = q; u < issued; ++u) unpin_one(j.items[u].sto);
-                        synced_tail = true;
+                        for (int u = q; u < issued; ++u) push_retire(j.bank, ev_[j.bank][u], j.items[u].sto);
                         break;
                     }
-                    host_pause();
-                    std::this_thread::yield();
-                    st = cudaEventQuery(ev_[q]);
+                    cudaError_t st = cudaEventQuery(ev_[j.bank][q]);
+                    bool deferred_tail = false;
+                    for (uint32_t it = 0; st == cudaErrorNotReady; ++it) {
+                        if (quit_atomic_.load(std::memory_order_acquire) ||
+                            drain_atomic_.load(std::memory_order_acquire) ||
+                            epoch_atomic_.load(std::memory_order_acquire) != my_gen) {
+                            for (int u = q; u < issued; ++u) push_retire(j.bank, ev_[j.bank][u], j.items[u].sto);
+                            deferred_tail = true;
+                            break;
+                        }
+                        for (int p = 0; p < 16; ++p) host_pause();
+                        if ((it & 0x3u) == 0x3u && retire_cnt_[other] > 0) poll_retire_bank(other);
+                        st = cudaEventQuery(ev_[j.bank][q]);
+                    }
+                    if (deferred_tail) break;
+                    if (st == cudaSuccess && slot_ok[q] && !quit_atomic_.load(std::memory_order_acquire) &&
+                        epoch_atomic_.load(std::memory_order_acquire) == my_gen) {
+                        SlotState& ms = meta_[j.bank][q];
+                        ms.layer = j.layer;
+                        ms.expert = j.items[q].expert;
+                        ms.ready_gen.store(my_gen, std::memory_order_release);
+                        landed_.fetch_add(1, std::memory_order_relaxed);
+                    } else if (st != cudaSuccess && st != cudaErrorNotReady) {
+                        (void) cudaGetLastError();
+                        failed_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    unpin_one(j.items[q].sto);
                 }
-                if (synced_tail) break;
-                if (st == cudaSuccess && slot_ok[q] && !quit_atomic_.load(std::memory_order_acquire) &&
-                    cur_gen_[j.bank].load(std::memory_order_acquire) == my_gen) {
-                    SlotState& ms = meta_[j.bank][q];
-                    ms.layer = j.layer;
-                    ms.expert = j.items[q].expert;
-                    ms.ready_gen.store(my_gen, std::memory_order_release);
-                    landed_.fetch_add(1, std::memory_order_relaxed);
-                } else if (st != cudaSuccess && st != cudaErrorNotReady) {
-                    (void) cudaGetLastError();
-                    failed_.fetch_add(1, std::memory_order_relaxed);
-                }
-                unpin_one(j.items[q].sto);
+                const uint64_t pt1 = now_ns();
+                if (pt1 > pt0) poll_ns_.fetch_add(pt1 - pt0, std::memory_order_relaxed);
             }
-            finish_job();
+            if (!retire_empty_all()) poll_retire_all();
+            if (finish_job()) allow_spin = false;
         }
+        sync_retire_all();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            retire_busy_ = false;
+        }
+        drain_cv_.notify_all();
     }
 
     int dev_id_ = 0;
@@ -660,11 +960,19 @@ private:
     uint8_t* bank_vram_[kAheadBanks] = {nullptr, nullptr};
     size_t stride_ = 0;
     int slots_ = 0;
-    cudaEvent_t ev_[kAheadMax] = {};
+    int flush_mode_ = 1;
+    int prio_ = 1;
+    int spin_us_ = 5000;
+    cudaEvent_t ev_[kAheadBanks][kAheadMax] = {};
+    RetireItem retire_[kAheadBanks][kAheadMax] = {};
+    int retire_head_[kAheadBanks] = {};
+    int retire_cnt_[kAheadBanks] = {};
     std::function<void(int)> unpin_;
     std::atomic<bool> active_{false};
     std::atomic<bool> quit_atomic_{false};
+    std::atomic<bool> drain_atomic_{false};
     std::atomic<uint64_t> epoch_atomic_{0};
+    std::atomic<uint64_t> pend_seq_{0};
     std::atomic<uint64_t> cur_gen_[kAheadBanks]{};
     SlotState meta_[kAheadBanks][kAheadMax];
     std::mutex mu_;
@@ -673,12 +981,19 @@ private:
     bool quit_ = false;
     bool has_pend_ = false;
     bool busy_ = false;
+    bool retire_busy_ = false;
     bool drain_req_ = false;
+    bool sleeping_ = false;
     uint64_t epoch_ = 0;
     uint64_t pend_gen_ = 0;
+    uint64_t pend_ts_ns_ = 0;
+    uint64_t seen_pend_seq_ = 0;
     AheadJob pend_{};
     std::thread th_;
     std::atomic<uint64_t> submitted_{0}, issued_{0}, landed_{0}, dropped_{0}, failed_{0};
+    std::atomic<uint64_t> jobs_sub_{0}, jobs_pop_{0}, jobs_iss_{0};
+    std::atomic<uint64_t> drop_pend_{0}, drop_gate_{0}, drop_mid_{0};
+    std::atomic<uint64_t> wake_ns_{0}, gate_ns_{0}, issue_ns_{0}, poll_ns_{0}, sync_ns_{0};
 };
 
 }  // namespace maya::ds4::pcie

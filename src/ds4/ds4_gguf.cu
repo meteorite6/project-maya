@@ -1950,7 +1950,13 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
             return v != nullptr ? std::atoi(v) : 0;
         }();
         if (vec && tc > 0 && (NC >= 4 || (tc >= 2 && NC == 2)) && q8_tc_ok(J, nj) && q8_tc_dev()) {
-            if ((max_n + 31) / 32 * nj >= 128) {
+            static const int mt_env = [] {
+                const char* v = std::getenv("MAYA_DS4_Q8MV_MT");
+                if (v == nullptr) v = std::getenv("DS4_Q8MV_MT");
+                return v != nullptr && v[0] != '\0' ? std::atoi(v) : 0;
+            }();
+            const bool use_mt2 = mt_env == 2 || (mt_env == 0 && (max_n + 31) / 32 * nj >= 256);
+            if (use_mt2) {
                 q8_tc_carve<q8_mv_tc_kernel<NC, 2, 2, 16>>(s);
                 pdl_launch(q8_mv_tc_kernel<NC, 2, 2, 16>, dim3((unsigned) ((max_n + 31) / 32), (unsigned) nj), 256,
                            (size_t) q8_tc_smem<2, 2, 16>(), s, J);

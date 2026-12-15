@@ -259,6 +259,9 @@ void prof_line(const maya::ds4::Stats& s0, const maya::ds4::Stats& s) {
     //  norm, 10 the core - the KV rows' finish, the compressor, the indexer, the sparse attention)
     const double att_w = (s.prof_ms[1] - s0.prof_ms[1]) + (s.prof_ms[8] - s0.prof_ms[8]) +
                          (s.prof_ms[9] - s0.prof_ms[9]) + (s.prof_ms[10] - s0.prof_ms[10]);
+    const double rt_w = s.prof_ms[11] - s0.prof_ms[11];
+    const double sh_w = s.prof_ms[2] - s0.prof_ms[2];
+    const double rtsh_w = rt_w + sh_w;
     const double st_w = (s.prof_ms[6] - s0.prof_ms[6]) + (s.prof_ms[7] - s0.prof_ms[7]);
     const double rw = pr / pw;   // rows a window
     char sg_w[64] = "", sg_r[64] = "";
@@ -270,13 +273,13 @@ void prof_line(const maya::ds4::Stats& s0, const maya::ds4::Stats& s) {
                          "attention %.2f, routing + shared expert %.2f, %sexperts gate/up %.2f, waiting for the CPU "
                          "lane %.2f, down + post %.2f; %lld windows, %.2f rows a window\n",
                  sum, rw, sum / rw, (s.prof_ms[0] - s0.prof_ms[0]) / pw, att_w / pw,
-                 (s.prof_ms[2] - s0.prof_ms[2]) / pw, sg_w, (s.prof_ms[3] - s0.prof_ms[3]) / pw,
+                 rtsh_w / pw, sg_w, (s.prof_ms[3] - s0.prof_ms[3]) / pw,
                  (s.prof_ms[4] - s0.prof_ms[4]) / pw, (s.prof_ms[5] - s0.prof_ms[5]) / pw,
                  (long long) (s.prof_tokens - s0.prof_tokens), rw);
     std::fprintf(stderr, "GPU per row (DS4_PROF): %.3f ms - between layers %.3f, attention %.3f, routing + shared "
                          "expert %.3f, %sexperts gate/up %.3f, waiting for the CPU lane %.3f, down + post %.3f\n",
                  sum / rw, (s.prof_ms[0] - s0.prof_ms[0]) / pr, att_w / pr,
-                 (s.prof_ms[2] - s0.prof_ms[2]) / pr, sg_r, (s.prof_ms[3] - s0.prof_ms[3]) / pr,
+                 rtsh_w / pr, sg_r, (s.prof_ms[3] - s0.prof_ms[3]) / pr,
                  (s.prof_ms[4] - s0.prof_ms[4]) / pr, (s.prof_ms[5] - s0.prof_ms[5]) / pr);
     // (each GPU apart, a step - a window now, plain or verify alike - and its rows)
     const double rows = pr / pw;
@@ -297,12 +300,21 @@ void prof_line(const maya::ds4::Stats& s0, const maya::ds4::Stats& s) {
                              "+ wq_b %.2f, core (kv + indexer + sparse) %.2f, out projections %.2f\n",
                      (s.prof_ms[8] - s0.prof_ms[8]) / pw, (s.prof_ms[9] - s0.prof_ms[9]) / pw,
                      (s.prof_ms[10] - s0.prof_ms[10]) / pw, (s.prof_ms[1] - s0.prof_ms[1]) / pw);
+    if (rt_w > 0.0)
+        std::fprintf(stderr, "GPU per window, rt+sh detail (DS4_PROF): hc + router %.2f, shared s1/s2/s3 %.2f\n",
+                     rt_w / pw, sh_w / pw);
     if (st_w > 0.0)
         std::fprintf(stderr, "GPU per window, MoE win detail (DS4_PROF): stream fetch %.2f, group %.2f, "
                              "experts (gu+down on T>1) %.2f, waiting for CPU %.2f, post %.2f\n",
                      (s.prof_ms[6] - s0.prof_ms[6]) / pw, (s.prof_ms[7] - s0.prof_ms[7]) / pw,
                      (s.prof_ms[3] - s0.prof_ms[3]) / pw, (s.prof_ms[4] - s0.prof_ms[4]) / pw,
                      (s.prof_ms[5] - s0.prof_ms[5]) / pw);
+    if (s.drafts_rounds > s0.drafts_rounds) {
+        const long long dr = s.drafts_rounds - s0.drafts_rounds;
+        const double dm = s.draft_ms - s0.draft_ms;
+        std::fprintf(stderr, "DSpark drafting (DS4_PROF): %.2f ms/round (%.2f ms total, %lld rounds)\n",
+                     dm / (double) dr, dm, dr);
+    }
 }
 
 // The drafts between two stats: each draft position (1st, 2nd, ..) - how often it was verified with every draft

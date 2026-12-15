@@ -2643,7 +2643,7 @@ static int rows_a_warp(int max_n, int max_c, bool q6 = false, long long tot_n = 
 // Each 32-element sub-block's two 16-element halves (s0 on 0..15, s1 on 16..31) use exact int32 m16n8k16 dots, then
 // fmaf(xd, fmul_no_fma(dw, (float)(s0 * lo + s1 * hi)), acc) in bit-reversed class order bitrev5(4 * warp + i),
 // matching mv_kernel<kQ6_K>'s lane sums and warp_sum (^16, ^8, ^4, ^2, ^1) FP32 tree bit for bit.
-// DS4_Q6MV_TC (MAYA_DS4_Q6MV_TC): 0 off, 1 (default on sm_80+) for 2..16 cols, 2 for 1..16 cols.
+// DS4_Q6MV_TC (MAYA_DS4_Q6MV_TC): 0 off, 1 for 2..16 cols, 2 (default on sm_80+) for 1..16 cols.
 __device__ __forceinline__ void q6_cp8(void* s, const void* g) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const unsigned sa = (unsigned) __cvta_generic_to_shared(s);
@@ -2694,14 +2694,19 @@ __device__ __forceinline__ void q6_mma_s8(uint32_t a0, uint32_t a1, uint32_t b0,
 #endif
 }
 // CH=4 super-blocks (1024 values = 32 sub-blocks = 840 B/row, padded to 848 B/row for bank-conflict-free LDS),
-// double-buffered (27,136 B SMEM), 8-byte cp.async.ca (handles k = 4096, 5120, 6144, 8192 and any k % 1024 == 0).
-template <int NT>
+// double-buffered (27,136 B SMEM).  CG16=0: 8-byte cp.async.ca; CG16=1: 16-byte cp.async.cg (ld % 16 == 0, even nch,
+// odd chunks read 8 B earlier so src is 16B-aligned and strictly in-bounds); CG16=2: 16-byte cp.async.cg (contiguous
+// ld == nch * 840, ld % 16 == 8, odd nch, n % 16 == 0, pad = ((r ^ ch) & 1) * 8).
+template <int NT, int CG16 = 0>
 __global__ void __launch_bounds__(kThreads) q6k_mv_tc_4_kernel(const Jobs J) {
+    static_assert(CG16 == 0 || CG16 == 1 || CG16 == 2, "CG16 mode");
     pdl_wait();
     pdl_trigger();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int kR = 16, kCh = 4, kRaw = kCh * 210, kStr = 848, kPieces = kRaw / 8, kStg = 2, kCW = 8 * NT;
-    static_assert(kRaw == 840 && kStr % 16 == 0 && kStg * kR * kStr >= kWarps * kR * kCW * (int) sizeof(float),
+    constexpr int kR = 16, kCh = 4, kRaw = kCh * 210, kStr = 848, kPieces = kRaw / 8, kP16 = kStr / 16, kStg = 2,
+                  kCW = 8 * NT;
+    static_assert(kRaw == 840 && kStr % 16 == 0 && kP16 == 53 &&
+                      kStg * kR * kStr >= kWarps * kR * kCW * (int) sizeof(float),
                   "Q6_K TC CH=4 SMEM geometry");
     __shared__ __align__(16) uint8_t tc_sm[kStg * kR * kStr];
     const MvJob& b = J.j[blockIdx.y];
@@ -2714,9 +2719,18 @@ __global__ void __launch_bounds__(kThreads) q6k_mv_tc_4_kernel(const Jobs J) {
         if (ch < nch) {
             uint8_t* dst = tc_sm + (ch & 1) * (kR * kStr);
             const uint8_t* src = W0 + (size_t) ch * kRaw;
-            for (int i = tid; i < kR * kPieces; i += kThreads) {
-                const int r = i / kPieces, p = i - r * kPieces;
-                q6_cp8(dst + r * kStr + p * 8, src + (size_t) r * b.ld + p * 8);
+            if constexpr (CG16 != 0) {
+#pragma unroll
+                for (int i = tid; i < kR * kP16; i += kThreads) {
+                    const int r = i / kP16, p = i - r * kP16;
+                    const int pad = CG16 == 2 ? (((r ^ ch) & 1) << 3) : ((ch & 1) << 3);
+                    q6_cp16(dst + r * kStr + p * 16, src + (size_t) r * b.ld - pad + p * 16);
+                }
+            } else {
+                for (int i = tid; i < kR * kPieces; i += kThreads) {
+                    const int r = i / kPieces, p = i - r * kPieces;
+                    q6_cp8(dst + r * kStr + p * 8, src + (size_t) r * b.ld + p * 8);
+                }
             }
         }
         q6_commit();
@@ -2774,11 +2788,12 @@ __global__ void __launch_bounds__(kThreads) q6k_mv_tc_4_kernel(const Jobs J) {
         q6_wait<1>();
         __syncthreads();
         const uint8_t* st = tc_sm + (ch & 1) * (kR * kStr);
+        const int gpad = CG16 == 2 ? (((g ^ ch) & 1) << 3) : (CG16 == 1 ? ((ch & 1) << 3) : 0);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int c = cls[i], jsb = c >> 3, ib = c & 7, hf = ib >> 2, qt = ib & 3;
             const int ql_off = 64 * hf + 32 * (qt & 1) + 4 * t, qh_off = 128 + 32 * hf + 4 * t;
-            const uint8_t* ra = st + g * kStr + jsb * 210;
+            const uint8_t* ra = st + g * kStr + gpad + jsb * 210;
             const uint8_t* rb = ra + 8 * kStr;
             uint32_t la0, la1, ha0, ha1, lb0, lb1, hb0, hb1;
             if ((jsb & 1) == 0) {
@@ -2854,11 +2869,13 @@ __global__ void __launch_bounds__(kThreads) q6k_mv_tc_5_kernel(const Jobs J) {
     const int ncol = b.ncol;
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const uint8_t* W0 = b.w + (size_t) row0 * kStr;
+#pragma unroll
     for (int i = tid; i < kPieces; i += kThreads) q6_cp16(tc_sm + i * 16, W0 + i * 16);
     q6_commit();
     int cls[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) cls[i] = (int) (__brev((unsigned) (4 * warp + i)) >> 27);
+    const int kbs[5] = {cls[0], cls[1], cls[2], cls[3], cls[0] + 32};
     float acc[4][NT][4];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
@@ -2868,9 +2885,29 @@ __global__ void __launch_bounds__(kThreads) q6k_mv_tc_5_kernel(const Jobs J) {
             for (int e = 0; e < 4; ++e) acc[i][n][e] = 0.0f;
     const uint32_t* xq = (const uint32_t*) b.xq;
     constexpr size_t kXqCs = 1280 / 4;
+    // Overlap all 5 sub-blocks' activation loads with the 16.8 KB cp.async.cg transfer for NT == 1 (1..8 cols).
+    uint32_t B0[NT == 1 ? 5 : 1], B1[NT == 1 ? 5 : 1];
+    float X0[NT == 1 ? 5 : 1], X1[NT == 1 ? 5 : 1];
+    if constexpr (NT == 1) {
+#pragma unroll
+        for (int si = 0; si < 5; ++si) {
+            const int kb = kbs[si];
+            uint32_t b0 = 0u, b1 = 0u;
+            if (g < ncol) {
+                const uint32_t* xp = xq + (size_t) g * kXqCs + (size_t) kb * 8 + t;
+                b0 = xp[0];
+                b1 = xp[4];
+            }
+            B0[si] = b0;
+            B1[si] = b1;
+            X0[si] = 2 * t < ncol ? b.xd[(size_t) (2 * t) * kNsb + kb] : 0.0f;
+            X1[si] = 2 * t + 1 < ncol ? b.xd[(size_t) (2 * t + 1) * kNsb + kb] : 0.0f;
+        }
+    }
     q6_wait<0>();
     __syncthreads();
-    auto accum_sb = [&](int slot, int kb) {
+    auto accum_sb = [&](int slot, int si) {
+        const int kb = kbs[si];
         const int jsb = kb >> 3, ib = kb & 7, hf = ib >> 2, qt = ib & 3;
         const int ql_off = 64 * hf + 32 * (qt & 1) + 4 * t, qh_off = 128 + 32 * hf + 4 * t;
         const uint8_t* ra = tc_sm + g * kStr + jsb * 210;
@@ -2885,15 +2922,23 @@ __global__ void __launch_bounds__(kThreads) q6k_mv_tc_5_kernel(const Jobs J) {
         const float dwa = h2f(ra + 208), dwb = h2f(rb + 208);
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
-            const int c0 = 8 * n;
             uint32_t b0 = 0u, b1 = 0u;
-            if (c0 + g < ncol) {
-                const uint32_t* xp = xq + (size_t) (c0 + g) * kXqCs + (size_t) kb * 8 + t;
-                b0 = xp[0];
-                b1 = xp[4];
+            float xs0 = 0.0f, xs1 = 0.0f;
+            if constexpr (NT == 1) {
+                b0 = B0[si];
+                b1 = B1[si];
+                xs0 = X0[si];
+                xs1 = X1[si];
+            } else {
+                const int c0 = 8 * n;
+                if (c0 + g < ncol) {
+                    const uint32_t* xp = xq + (size_t) (c0 + g) * kXqCs + (size_t) kb * 8 + t;
+                    b0 = xp[0];
+                    b1 = xp[4];
+                }
+                xs0 = c0 + 2 * t < ncol ? b.xd[(size_t) (c0 + 2 * t) * kNsb + kb] : 0.0f;
+                xs1 = c0 + 2 * t + 1 < ncol ? b.xd[(size_t) (c0 + 2 * t + 1) * kNsb + kb] : 0.0f;
             }
-            const float xs0 = c0 + 2 * t < ncol ? b.xd[(size_t) (c0 + 2 * t) * kNsb + kb] : 0.0f;
-            const float xs1 = c0 + 2 * t + 1 < ncol ? b.xd[(size_t) (c0 + 2 * t + 1) * kNsb + kb] : 0.0f;
             int l0, l1, l2, l3, h0, h1, h2, h3;
             q6_mma_s8(a0_lo, a1_lo, b0, l0, l1, l2, l3);
             q6_mma_s8(a0_hi, a1_hi, b1, h0, h1, h2, h3);
@@ -2904,8 +2949,8 @@ __global__ void __launch_bounds__(kThreads) q6k_mv_tc_5_kernel(const Jobs J) {
         }
     };
 #pragma unroll
-    for (int i = 0; i < 4; ++i) accum_sb(i, cls[i]);
-    accum_sb(0, cls[0] + 32);
+    for (int i = 0; i < 4; ++i) accum_sb(i, i);
+    accum_sb(0, 4);
     __syncthreads();
     float* red = (float*) tc_sm;
 #pragma unroll
@@ -2981,6 +3026,202 @@ static bool q6_tc_ok_5(const Jobs& J, int nj) {
         const MvJob& b = J.j[i];
         if (b.n < 16 || (b.n % 16) != 0 || b.k != 1280 || b.ld != 1050u || ((uintptr_t) b.w & 15u) != 0u ||
             ((uintptr_t) b.xq & 3u) != 0u || ((uintptr_t) b.xd & 3u) != 0u || b.ncol < 1 || b.ncol > 16)
+            return false;
+    }
+    return true;
+}
+static int q6_tc_cg16_mode(const Jobs& J, int nj) {
+    bool all1 = true, all2 = true;
+    for (int i = 0; i < nj; ++i) {
+        const MvJob& b = J.j[i];
+        if (((uintptr_t) b.w & 15u) != 0u) return 0;
+        const int nch = b.k / 1024;
+        all1 = all1 && (b.ld % 16u) == 0u && (nch & 1) == 0;
+        all2 = all2 && (b.ld % 16u) == 8u && (nch & 1) == 1 && b.ld == (size_t) nch * 840u;
+    }
+    return all1 ? 1 : (all2 ? 2 : 0);
+}
+template <int NT>
+static void launch_q6_tc_4(int cg, dim3 gtc, cudaStream_t s, const Jobs& J) {
+    if (cg == 1) {
+        q6_tc_carve<q6k_mv_tc_4_kernel<NT, 1>>(s);
+        pdl_launch(q6k_mv_tc_4_kernel<NT, 1>, gtc, kThreads, 0, s, J);
+    } else if (cg == 2) {
+        q6_tc_carve<q6k_mv_tc_4_kernel<NT, 2>>(s);
+        pdl_launch(q6k_mv_tc_4_kernel<NT, 2>, gtc, kThreads, 0, s, J);
+    } else {
+        q6_tc_carve<q6k_mv_tc_4_kernel<NT, 0>>(s);
+        pdl_launch(q6k_mv_tc_4_kernel<NT, 0>, gtc, kThreads, 0, s, J);
+    }
+}
+
+// Coalesced SMEM-staged Q5_K GEMV on INT8 tensor cores (sm_80+ mma.sync m16n8k32 s8): 16 rows/CTA, 8 warps,
+// double-buffered up to 4 super-blocks (4 * 176 = 704 B/row, padded to 720 B/row; 23,040 B SMEM, 100% 16B cp.async.cg).
+// Handles any k % 256 == 0 (incl. k = 2304 -> 9 super-blocks, k = 5120 -> 20).  Bit-exact to mv_kernel<kQ5_K> (kMinMV < 0).
+template <int NT>
+__global__ void __launch_bounds__(kThreads) q5k_mv_tc_kernel(const Jobs J) {
+    pdl_wait();
+    pdl_trigger();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int kR = 16, kCh = 4, kRaw = kCh * 176, kStr = 720, kStg = 2, kCW = 8 * NT;
+    static_assert(kRaw == 704 && kStr % 16 == 0 && kStg * kR * kStr >= kWarps * kR * kCW * (int) sizeof(float),
+                  "Q5_K TC SMEM geometry");
+    __shared__ __align__(16) uint8_t tc_sm[kStg * kR * kStr];
+    const MvJob& b = J.j[blockIdx.y];
+    const int row0 = (int) blockIdx.x * kR;
+    if (row0 >= b.n) return;
+    const int nb_sb = b.k / 256, nsb = b.k / 32, nch = (nb_sb + kCh - 1) / kCh, ncol = b.ncol;
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const uint8_t* W0 = b.w + (size_t) row0 * b.ld;
+    auto issue = [&](int ch) {
+        if (ch < nch) {
+            const int nsb_ch = min(kCh, nb_sb - ch * kCh), pcs = nsb_ch * 11;   // 176 B / 16 B = 11
+            uint8_t* dst = tc_sm + (ch & 1) * (kR * kStr);
+            const uint8_t* src = W0 + (size_t) ch * kRaw;
+            for (int i = tid; i < kR * pcs; i += kThreads) {
+                const int r = i / pcs, p = i - r * pcs;
+                q6_cp16(dst + r * kStr + p * 16, src + (size_t) r * b.ld + p * 16);
+            }
+        }
+        q6_commit();
+    };
+    issue(0);
+    int cls[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) cls[i] = (int) (__brev((unsigned) (4 * warp + i)) >> 27);
+    float acc[4][NT][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int n = 0; n < NT; ++n)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[i][n][e] = 0.0f;
+    const uint32_t* xq = (const uint32_t*) b.xq;
+    const size_t xq_cs = (size_t) (b.k / 4);
+    uint32_t B0[4][NT], B1[4][NT];
+    float X0[4][NT], X1[4][NT];
+    auto ldB = [&](int ch) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int kb = ch * 32 + cls[i];
+#pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                B0[i][n] = B1[i][n] = 0u;
+                X0[i][n] = X1[i][n] = 0.0f;
+                if (ch >= nch || kb >= nsb) continue;
+                const int c0 = 8 * n;
+                if (c0 + g < ncol) {
+                    const uint32_t* xp = xq + (size_t) (c0 + g) * xq_cs + (size_t) kb * 8 + t;
+                    B0[i][n] = xp[0];
+                    B1[i][n] = xp[4];
+                }
+                if (c0 + 2 * t < ncol) X0[i][n] = b.xd[(size_t) (c0 + 2 * t) * nsb + kb];
+                if (c0 + 2 * t + 1 < ncol) X1[i][n] = b.xd[(size_t) (c0 + 2 * t + 1) * nsb + kb];
+            }
+        }
+    };
+    ldB(0);
+    auto pack_q5 = [](uint32_t qs4, uint32_t qh4, int sh, int ib) {
+        return ((qs4 >> sh) & 0x0f0f0f0fu) | (((qh4 >> ib) & 0x01010101u) << 4);
+    };
+    auto dot_q5 = [](float dw, int sc, int d, float m0, float sl, float sh) {
+        const float v = fmul_no_fma(dw, (float) (sc * d));
+        return fsub_no_fma(v, fadd_no_fma(fmul_no_fma(m0, sl), fmul_no_fma(m0, sh)));
+    };
+    for (int ch = 0; ch < nch; ++ch) {
+        issue(ch + 1);
+        uint32_t b0r[4][NT], b1r[4][NT];
+        float x0r[4][NT], x1r[4][NT];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                b0r[i][n] = B0[i][n];
+                b1r[i][n] = B1[i][n];
+                x0r[i][n] = X0[i][n];
+                x1r[i][n] = X1[i][n];
+            }
+        ldB(ch + 1);
+        q6_wait<1>();
+        __syncthreads();
+        const uint8_t* st = tc_sm + (ch & 1) * (kR * kStr);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c = cls[i];
+            if (ch * 32 + c >= nsb) continue;   // warp-uniform
+            const int jsb = c >> 3, ib = c & 7, sh = 4 * (ib & 1);
+            const uint8_t* ra = st + g * kStr + jsb * 176;
+            const uint8_t* rb = ra + 8 * kStr;
+            const int qs_off = 48 + 32 * (ib >> 1) + 4 * t, qh_off = 16 + 4 * t;
+            const uint32_t a0 = pack_q5(*(const uint32_t*) (ra + qs_off), *(const uint32_t*) (ra + qh_off), sh, ib);
+            const uint32_t a1 = pack_q5(*(const uint32_t*) (rb + qs_off), *(const uint32_t*) (rb + qh_off), sh, ib);
+            const uint32_t a2 =
+                pack_q5(*(const uint32_t*) (ra + qs_off + 16), *(const uint32_t*) (ra + qh_off + 16), sh, ib);
+            const uint32_t a3 =
+                pack_q5(*(const uint32_t*) (rb + qs_off + 16), *(const uint32_t*) (rb + qh_off + 16), sh, ib);
+            int sca, ma_i, scb, mb_i;
+            q4k_scale(ra + 4, ib, sca, ma_i);
+            q4k_scale(rb + 4, ib, scb, mb_i);
+            const float dwa = h2f(ra), dwb = h2f(rb);
+            const float ma = fmul_no_fma(h2f(ra + 2), (float) ma_i);
+            const float mb = fmul_no_fma(h2f(rb + 2), (float) mb_i);
+#pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                int d0, d1, d2, d3;
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                    "{%10,%10,%10,%10};\n"
+                    : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0r[i][n]), "r"(b1r[i][n]), "r"(0));
+                int sl_g = __dp4a(0x01010101, (int) b0r[i][n], 0);
+                int sh_g = __dp4a(0x01010101, (int) b1r[i][n], 0);
+                sl_g += __shfl_xor_sync(0xffffffffu, sl_g, 1);
+                sl_g += __shfl_xor_sync(0xffffffffu, sl_g, 2);
+                sh_g += __shfl_xor_sync(0xffffffffu, sh_g, 1);
+                sh_g += __shfl_xor_sync(0xffffffffu, sh_g, 2);
+                const float sl0 = (float) __shfl_sync(0xffffffffu, sl_g, 8 * t);
+                const float sl1 = (float) __shfl_sync(0xffffffffu, sl_g, 8 * t + 4);
+                const float sh0 = (float) __shfl_sync(0xffffffffu, sh_g, 8 * t);
+                const float sh1 = (float) __shfl_sync(0xffffffffu, sh_g, 8 * t + 4);
+                const float xs0 = x0r[i][n], xs1 = x1r[i][n];
+                acc[i][n][0] = fmaf(xs0, dot_q5(dwa, sca, d0, ma, sl0, sh0), acc[i][n][0]);
+                acc[i][n][1] = fmaf(xs1, dot_q5(dwa, sca, d1, ma, sl1, sh1), acc[i][n][1]);
+                acc[i][n][2] = fmaf(xs0, dot_q5(dwb, scb, d2, mb, sl0, sh0), acc[i][n][2]);
+                acc[i][n][3] = fmaf(xs1, dot_q5(dwb, scb, d3, mb, sl1, sh1), acc[i][n][3]);
+            }
+        }
+        __syncthreads();
+    }
+    q6_wait<0>();
+    __syncthreads();
+    float* red = (float*) tc_sm;
+#pragma unroll
+    for (int n = 0; n < NT; ++n)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int row = g + (e >= 2 ? 8 : 0), col = 8 * n + 2 * t + (e & 1);
+            red[(warp * kR + row) * kCW + col] = (acc[0][n][e] + acc[1][n][e]) + (acc[2][n][e] + acc[3][n][e]);
+        }
+    __syncthreads();
+    for (int i = tid; i < kR * kCW; i += kThreads) {
+        const int row = i / kCW, col = i - row * kCW;
+        if (col >= ncol) continue;
+        float p[8];
+#pragma unroll
+        for (int w = 0; w < 8; ++w) p[w] = red[(w * kR + row) * kCW + col];
+        const float v = ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+        b.y[(size_t) col * b.ycs + row0 + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row0 + row] : 0.0f);
+    }
+#else
+    (void) J;
+#endif
+}
+static bool q5_tc_ok(const Jobs& J, int nj) {
+    for (int i = 0; i < nj; ++i) {
+        const MvJob& b = J.j[i];
+        if (b.n < 16 || (b.n % 16) != 0 || b.k < 256 || (b.k % 256) != 0 || (b.ld % 16u) != 0u ||
+            b.ld < (size_t) (b.k / 256) * 176u || ((uintptr_t) b.w & 15u) != 0u || ((uintptr_t) b.xq & 3u) != 0u ||
+            ((uintptr_t) b.xd & 3u) != 0u || b.ncol < 1 || b.ncol > 16)
             return false;
     }
     return true;
@@ -3578,7 +3819,7 @@ void launch_gu(const Args& a, dim3 grid, cudaStream_t s) {
     }
     // (PAIR: 2 rows a warp, RW 1's bits - a V100, Hy4's experts: IQ2_XXS -12..-20% at 1-4 entries an expert, IQ3_XXS
     //  -17% at one and 2-5% slower at more, its doubled sums' registers; other types: as before)
-    if constexpr ((T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1)) && EPI == 0 && kGuRW == 1) {
+    if constexpr (((T == kIQ2_XXS && NE <= 5) || (T == kIQ3_XXS && NE == 1)) && EPI == 0 && kGuRW == 1) {
         if (gu_pair() && grid.x % 2 == 0 && a.n_embd / 32 >= 32) {
             pdl_launch(gate_up_kernel<T, NE, 1, false, 2, EPI, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
                        (int) grid.y);
@@ -4076,18 +4317,19 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
         static const int q6_tc = [] {
             const char* e = std::getenv("MAYA_DS4_Q6MV_TC");
             if (e == nullptr) e = std::getenv("DS4_Q6MV_TC");
-            return e == nullptr || e[0] == '\0' ? 1 : std::atoi(e);
+            return e == nullptr || e[0] == '\0' ? 2 : std::atoi(e);
+        }();
+        static const bool q6_cg16 = [] {
+            const char* e = std::getenv("MAYA_DS4_Q6MV_CG16");
+            if (e == nullptr) e = std::getenv("DS4_Q6MV_CG16");
+            return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
         }();
         if (q6_tc > 0 && max_c <= 16 && (max_c >= 2 || q6_tc >= 2) && q6_tc_dev()) {
             const dim3 gtc((unsigned) ((max_n + 15) / 16), (unsigned) nj);
             if (q6_tc_ok_4(J, nj)) {
-                if (max_c <= 8) {
-                    q6_tc_carve<q6k_mv_tc_4_kernel<1>>(s);
-                    pdl_launch(q6k_mv_tc_4_kernel<1>, gtc, kThreads, 0, s, J);
-                } else {
-                    q6_tc_carve<q6k_mv_tc_4_kernel<2>>(s);
-                    pdl_launch(q6k_mv_tc_4_kernel<2>, gtc, kThreads, 0, s, J);
-                }
+                const int cg = q6_cg16 ? q6_tc_cg16_mode(J, nj) : 0;
+                if (max_c <= 8) launch_q6_tc_4<1>(cg, gtc, s, J);
+                else launch_q6_tc_4<2>(cg, gtc, s, J);
                 return;
             }
             if (q6_tc_ok_5(J, nj)) {
@@ -4100,6 +4342,24 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
                 }
                 return;
             }
+        }
+    }
+    if constexpr (T == kQ5_K && kMinMV < 0) {
+        static const int q5_tc = [] {
+            const char* e = std::getenv("MAYA_DS4_Q5MV_TC");
+            if (e == nullptr) e = std::getenv("DS4_Q5MV_TC");
+            return e == nullptr || e[0] == '\0' ? 1 : std::atoi(e);
+        }();
+        if (q5_tc > 0 && max_c <= 16 && q6_tc_dev() && q5_tc_ok(J, nj)) {
+            const dim3 gtc((unsigned) ((max_n + 15) / 16), (unsigned) nj);
+            if (max_c <= 8) {
+                q6_tc_carve<q5k_mv_tc_kernel<1>>(s);
+                pdl_launch(q5k_mv_tc_kernel<1>, gtc, kThreads, 0, s, J);
+            } else {
+                q6_tc_carve<q5k_mv_tc_kernel<2>>(s);
+                pdl_launch(q5k_mv_tc_kernel<2>, gtc, kThreads, 0, s, J);
+            }
+            return;
         }
     }
 #endif

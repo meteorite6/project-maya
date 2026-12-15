@@ -2761,8 +2761,9 @@ struct Model::Impl {
                 if (!chunk_sample) {
                     for (int dv = 0; dv < 2; ++dv) {
                         for (int i = 0; i < 6; ++i) st.prof_dev_ms[dv][i] += dev_ms[dv][i];
-                        // Match st.prof_ms's full attention total (stages 1 + 8 + 9 + 10) on per-GPU lines.
+                        // Match st.prof_ms's full attention (1+8+9+10) and rt+sh (2+11) totals on per-GPU lines.
                         st.prof_dev_ms[dv][1] += dev_ms[dv][8] + dev_ms[dv][9] + dev_ms[dv][10];
+                        st.prof_dev_ms[dv][2] += dev_ms[dv][11];
                     }
                     st.prof_rows += prof_T;
                     ++st.prof_tokens;
@@ -10192,7 +10193,7 @@ struct Model::Impl {
         };
         if (!pk.gguf) return off("it holds a GGUF's experts only");
         if (ram_tier) return off("the RAM tier (MAYA_DS4_RAM_TIER) is on");
-        const bool store_mtp = store_env("DS4_STORE_MTP", 0.0) != 0 && g.n_mtp > 0;
+        const bool store_mtp = store_env("DS4_STORE_MTP", 1.0) != 0 && g.n_mtp > 0;
         const size_t n_geo = store_mtp ? std::max<size_t>((size_t) g.nl, L.size()) : (size_t) g.nl;
         std::vector<ExpertStore::Geo> geo(n_geo);   // (trunk layers; DS4_STORE_MTP=1 includes DSpark MTP layers)
         size_t lane = 0, all = 0;   // (the in-place CPU-lane experts; every routed expert of the layers)
@@ -10387,9 +10388,9 @@ struct Model::Impl {
         }
         if (!has_weights) c.expert_weight.clear();
         c.pin_large_first = store_env("DS4_STORE_PIN_LARGE", 1.0) != 0;
-        if (store_mtp) {
-            // MTP layers are CPU-lane only (not PCIe-streamed): give them priority 0 so they never displace trunk
-            // layers from the CUDA pin budget (they still reside in the unpinned store tail).
+        if (store_mtp && !lane_mtp_pin()) {
+            // MTP layers are CPU-lane only by default (not PCIe-streamed): give them priority 0 so they never displace
+            // trunk layers from the CUDA pin budget (they still reside in the unpinned store tail).
             c.layer_pin_prio.assign(n_geo, 0.0f);
             for (const Layer& l : L) {
                 if (l.mtp || l.il < 0 || (size_t) l.il >= n_geo || geo[(size_t) l.il].n_exp == 0) continue;
@@ -18907,7 +18908,7 @@ struct Model::Impl {
     std::mutex ln_def_mu;                  // guards ln_def_sto (pinned slots awaiting device sync after timeout)
     std::vector<int> ln_def_sto;
     std::vector<std::unique_ptr<pcie::AheadPrefetcher>> ln_ahead;   // per-device cross-layer l+1 CE prefetcher
-    std::atomic<uint64_t> ln_ahead_used{0};
+    std::atomic<uint64_t> ln_ahead_used{0}, ln_ahead_probes{0}, ln_ahead_hits{0};
     std::function<void(int)> ln_fn;
     // a request's split, serve_lane's (lane_take -> lane_answer)
     struct LaneTake {
@@ -18933,9 +18934,25 @@ struct Model::Impl {
     int lane_win_class(int li) const {
         return li >= 0 && li < (int) ln_win_layer.size() ? ln_win_layer[(size_t) li] : -1;
     }
-    // a layer the PCIe lane can serve: a trunk layer of one GPU, a GGUF's experts, whose decode picks fit the slots
+    // a layer the PCIe lane can serve: a trunk layer (or MTP block when DS4_MTP_STREAM=1) of one GPU, GGUF experts
+    static bool lane_mtp_stream() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_MTP_STREAM");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    static bool lane_mtp_pin() {
+        static const bool on = [] {
+            if (lane_mtp_stream()) return true;
+            const char* v = ds4_env("DS4_MTP_PIN");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        return on;
+    }
     static bool lane_layer_ok(const Layer& l) {
-        return !l.mtp && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && l.k_exp > 0 && l.k_exp <= kPicks && l.blob > 0;
+        return (!l.mtp || lane_mtp_stream()) && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && l.k_exp > 0 &&
+               l.k_exp <= kPicks && l.blob > 0;
     }
     std::string lane_fmt(const Layer& l) const {
         return std::string(gg::type_name(gg::expert_type(l.lay, 0))) + "/" + gg::type_name(gg::expert_type(l.lay, 1)) +
@@ -19069,9 +19086,21 @@ struct Model::Impl {
             const char* v = ds4_env("DS4_PCIE_AHEAD_DEFER");
             return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
         }();
+        static const pcie::AheadCfg acfg = [] {
+            pcie::AheadCfg c;
+            if (const char* v = ds4_env("DS4_PCIE_AHEAD_FLUSH"); v != nullptr && v[0] != '\0')
+                c.flush_mode = std::max(0, std::min(2, std::atoi(v)));
+            if (const char* v = ds4_env("DS4_PCIE_AHEAD_PRIO"); v != nullptr && v[0] != '\0')
+                c.prio = std::max(0, std::min(2, std::atoi(v)));
+            if (const char* v = ds4_env("DS4_PCIE_AHEAD_SPIN_US"); v != nullptr && v[0] != '\0')
+                c.spin_us = std::max(0, std::min(100000, std::atoi(v)));
+            return c;
+        }();
         ln_ahead.clear();
         ln_ahead.resize(ln_dev.size());
         ln_ahead_used.store(0, std::memory_order_relaxed);
+        ln_ahead_probes.store(0, std::memory_order_relaxed);
+        ln_ahead_hits.store(0, std::memory_order_relaxed);
         bool any = false;
         for (size_t di = 0; di < ln_dev.size(); ++di) {
             LaneDev& D = ln_dev[di];
@@ -19086,11 +19115,12 @@ struct Model::Impl {
             };
             auto ap = std::make_unique<pcie::AheadPrefetcher>();
             if (ap->start(devs[di].id, D.cs, banks, D.stride, D.ahead_slots,
-                          [this](int s) { if (store) store->unpin(s); })) {
-                std::fprintf(stderr, "ds4: PCIe ahead prefetch: CUDA%d %dx%d slots (%.1f MiB), defer=%d\n",
+                          [this](int s) { if (store) store->unpin(s); }, acfg)) {
+                std::fprintf(stderr,
+                             "ds4: PCIe ahead prefetch: CUDA%d %dx%d slots (%.1f MiB), defer=%d flush=%d prio=%d spin=%dus\n",
                              devs[di].id, pcie::kAheadBanks, D.ahead_slots,
                              (double) pcie::kAheadBanks * (double) D.ahead_slots * (double) D.stride / 1048576.0,
-                             defer ? 1 : 0);
+                             defer ? 1 : 0, acfg.flush_mode, acfg.prio, acfg.spin_us);
                 ln_ahead[di] = std::move(ap);
                 any = true;
             } else {
@@ -19105,25 +19135,50 @@ struct Model::Impl {
             if (ap && ap->active()) ap->drain();
     }
     void lane_ahead_stop() {
-        uint64_t sub = 0, iss = 0, land = 0, drop = 0, fail = 0;
+        pcie::AheadStats tot{};
         for (auto& ap : ln_ahead) {
             if (!ap) continue;
             ap->stop();
             const pcie::AheadStats s = ap->stats();
-            sub += s.submitted;
-            iss += s.issued;
-            land += s.landed;
-            drop += s.dropped;
-            fail += s.failed;
+            tot.submitted += s.submitted;
+            tot.issued += s.issued;
+            tot.landed += s.landed;
+            tot.dropped += s.dropped;
+            tot.failed += s.failed;
+            tot.jobs_sub += s.jobs_sub;
+            tot.jobs_pop += s.jobs_pop;
+            tot.jobs_iss += s.jobs_iss;
+            tot.drop_pend += s.drop_pend;
+            tot.drop_gate += s.drop_gate;
+            tot.drop_mid += s.drop_mid;
+            tot.wake_ns += s.wake_ns;
+            tot.gate_ns += s.gate_ns;
+            tot.issue_ns += s.issue_ns;
+            tot.poll_ns += s.poll_ns;
+            tot.sync_ns += s.sync_ns;
         }
         ln_ahead.clear();
-        if (sub > 0)
+        if (tot.submitted > 0) {
+            const double jpop = (double) std::max<uint64_t>(1, tot.jobs_pop);
+            const double jiss = (double) std::max<uint64_t>(1, tot.jobs_iss);
             std::fprintf(stderr,
                          "ds4: PCIe ahead prefetch: submitted %llu, issued %llu, landed %llu, used %llu, "
-                         "dropped %llu, failed %llu\n",
-                         (unsigned long long) sub, (unsigned long long) iss, (unsigned long long) land,
+                         "dropped %llu, failed %llu; probes %llu hits %llu; drop pend %llu gate %llu mid %llu; "
+                         "jobs sub %llu pop %llu iss %llu; "
+                         "us/job wake %.1f gate %.1f issue %.1f poll %.1f sync %.1f\n",
+                         (unsigned long long) tot.submitted, (unsigned long long) tot.issued,
+                         (unsigned long long) tot.landed,
                          (unsigned long long) ln_ahead_used.load(std::memory_order_relaxed),
-                         (unsigned long long) drop, (unsigned long long) fail);
+                         (unsigned long long) tot.dropped, (unsigned long long) tot.failed,
+                         (unsigned long long) ln_ahead_probes.load(std::memory_order_relaxed),
+                         (unsigned long long) ln_ahead_hits.load(std::memory_order_relaxed),
+                         (unsigned long long) tot.drop_pend, (unsigned long long) tot.drop_gate,
+                         (unsigned long long) tot.drop_mid, (unsigned long long) tot.jobs_sub,
+                         (unsigned long long) tot.jobs_pop, (unsigned long long) tot.jobs_iss,
+                         (double) tot.wake_ns / (1e3 * jpop), (double) tot.gate_ns / (1e3 * jpop),
+                         (double) tot.issue_ns / (1e3 * jiss), (double) tot.poll_ns / (1e3 * jiss),
+                         (double) tot.sync_ns / (1e3 * jiss));
+        }
     }
     // (serve_lane, zero CUDA calls) queue top-K unique off-VRAM pinned-RAM experts predicted for layer li + 1
     // into ping-pong bank (li + 1) & 1.  Bank reuse is safe because serve_lane only sees layer li after d.st
@@ -19506,7 +19561,11 @@ struct Model::Impl {
         const bool probe_ok = !D.direct && (size_t) C.dev < ln_ahead.size() && ln_ahead[(size_t) C.dev] &&
                               ln_ahead[(size_t) C.dev]->active() && !picks.empty() &&
                               (!ln_force.empty() || (!tok_ab_off.load(std::memory_order_relaxed) && C.ab[0].verdict >= 0));
-        if (probe_ok) nh = ln_ahead[(size_t) C.dev]->probe(l.il, l.il & 1, hits, pcie::kAheadMax);
+        if (probe_ok) {
+            nh = ln_ahead[(size_t) C.dev]->probe(l.il, l.il & 1, hits, pcie::kAheadMax);
+            ln_ahead_probes.fetch_add(1, std::memory_order_relaxed);
+            if (nh > 0) ln_ahead_hits.fetch_add((uint64_t) nh, std::memory_order_relaxed);
+        }
         auto find_hit = [&](int e) -> unsigned long long {
             for (int h = 0; h < nh; ++h)
                 if (hits[h].expert == e) return hits[h].dev_ptr;
@@ -19704,6 +19763,8 @@ struct Model::Impl {
         if (ln_force.empty() && !off && !D.direct && (size_t) C.dev < ln_ahead.size() && ln_ahead[(size_t) C.dev] &&
             ln_ahead[(size_t) C.dev]->active() && !picks.empty()) {
             nh = ln_ahead[(size_t) C.dev]->probe(l.il, l.il & 1, hits, pcie::kAheadMax);
+            ln_ahead_probes.fetch_add(1, std::memory_order_relaxed);
+            if (nh > 0) ln_ahead_hits.fetch_add((uint64_t) nh, std::memory_order_relaxed);
         }
         auto find_hit = [&](int e) -> unsigned long long {
             for (int h = 0; h < nh; ++h)
@@ -19753,7 +19814,7 @@ struct Model::Impl {
             }();
             static const int disk_ol_env = [] {
                 const char* v = ds4_env("DS4_DISK_OVERLAP");
-                return v != nullptr && v[0] != '\0' ? std::atoi(v) : 1;
+                return v != nullptr && v[0] != '\0' ? std::atoi(v) : 0;
             }();
             const bool disk_ol = disk_ol_env != 0 && store_split && store && store->covers(l.il);
             double total_extra = (double) fixed_extra;
@@ -20109,10 +20170,10 @@ struct Model::Impl {
     double lane_disk_alpha(const Layer& l) const {
         static const double env_a = [] {
             const char* v = ds4_env("DS4_DISK_ALPHA");
-            return v != nullptr && v[0] != '\0' ? std::max(0.0, std::min(1.0, std::atof(v))) : -1.0;
+            return v != nullptr && v[0] != '\0' ? std::max(0.0, std::min(1.0, std::atof(v))) : 1.0;
         }();
-        if (env_a >= 0.0) return env_a;
-        return (store && store->covers(l.il) && store_readers > 1) ? 0.6 : 1.0;
+        (void) l;
+        return env_a;
     }
     bool lane_time(LaneCls& C, const std::vector<int>& ex, const std::vector<int>& ex_st, const LaneGpu& b,
                    const pcie::Costs* cpu, bool check_gen2, bool& dev_link_slow) {
@@ -20170,7 +20231,7 @@ struct Model::Impl {
             }
             if ((double) l.blob / (std::max(k.p, 1e-6) * 1e6) < 12.0) dev_link_slow = true;
         }
-        const int ng = std::min(ln_dev[(size_t) C.dev].slots, (int) ex_st.size());
+        const int ng = std::min({ln_dev[(size_t) C.dev].slots, (int) ex_st.size(), l.mtp ? l.k_exp : kPicks});
         if (lane_stream_ms(l, C.dev, ex_st, ng, 1, rot, b) < 0) return false;   // (every slot the timing reads: an expert)
         const double g0 = lane_gpu_ms(l, C.dev, b, 0), gn = lane_gpu_ms(l, C.dev, b, ng);
         if (g0 < 0 || gn < 0) return false;
@@ -20216,6 +20277,7 @@ struct Model::Impl {
         std::vector<int> cls_best_pin;
         for (const Layer& l : L) {
             if (!lane_layer_ok(l) || ln_dev[(size_t) l.dev].vram == nullptr || l.n_vram >= l.n_exp) continue;
+            if (l.mtp && !(store && store->covers(l.il) && store->pinned())) continue;
             const std::string f = lane_fmt(l);
             int ci = -1;
             for (size_t c = 0; c < ln_cls.size(); ++c)
@@ -28746,6 +28808,7 @@ struct Model::Impl {
                               prior_for(l));
             }
             if (rh_mir() && lead && !rh_req_out(slot, T, s, err)) return false;
+            prof_mark(d, 11);   // (DS4_PROF: FFN hc + router, split from shared expert s1/s2/s3 in stage 2)
             {
                 x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
                 if (!mv_n(d, js, 2, err, ffn_q8)) return false;
