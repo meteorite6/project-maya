@@ -4,8 +4,10 @@
 // them up to any other I/O.
 //  - a slot holds one expert: its three matrices, each in a region of whole 4096-byte pages, read from the model's
 //    files past the page cache (Linux: O_DIRECT - Pack's dfds; elsewhere, or where the file system refuses it, through
-//    the buffered handles), so each read lands its matrix at the region's start + (file offset % 4096): nothing is moved
-//    after the read, and a matrix lies at the page offset the file's mapping has it at
+//    the buffered handles).  To keep zero-copy PCIe / L2 cache-line reads and SIMD loads aligned even on 32-byte-aligned
+//    GGUF packs, each matrix is placed at (file offset % 4096) rounded down to kMatAlign (128 B): unbuffered reads read
+//    at the page boundary and memmove down in place only when raw_lead != aligned, while buffered reads and put() write
+//    straight to the aligned offset (zero extra RAM; aligned + ceil(bytes/16)*16 <= room - 113)
 //  - layers are grouped into exact page-aligned size classes so mixed-quant models do not pad smaller layers to the
 //    largest layer's slot size
 //  - which expert gives way: lru (the least recently asked for) or lfu (the lowest heat - its asks, decayed layer by
@@ -53,6 +55,9 @@ inline uint64_t store_auto_bytes(uint64_t avail, uint64_t room, uint64_t cap, ui
 class ExpertStore {
 public:
     static constexpr uint64_t kAlign = os::kDirectAlign;
+    static constexpr uint64_t kMatAlign = 128;   // 64B CPU/PCIe + 128B GPU L2 cache-line alignment inside each region
+    static_assert((kMatAlign & (kMatAlign - 1)) == 0 && kMatAlign <= kAlign && (kAlign % kMatAlign) == 0,
+                  "kMatAlign must be a power of two dividing kAlign");
     /// a layer's experts in the files: expert e's matrix r (0 gate, 1 up, 2 down) is bytes[r] at off[r] + e stride[r]
     /// of file file[r] (n_exp 0: a layer the store does not cover)
     struct Geo {
@@ -411,10 +416,10 @@ public:
     }
     const Counts& counts() const { return counts_; }
     bool covers(int layer) const { return layer >= 0 && layer < (int) geo_.size() && geo_[(size_t) layer].n_exp > 0; }
-    /// where expert e's matrix r lies in its slot: the region's start + its file offset's lead
+    /// where expert e's matrix r lies in its slot: the region's start + its file offset's lead rounded down to kMatAlign
     uint64_t lead(int layer, int e, int r) const {
         const Geo& g = geo_[(size_t) layer];
-        return (g.off[r] + (uint64_t) e * g.stride[r]) % kAlign;
+        return ((g.off[r] + (uint64_t) e * g.stride[r]) % kAlign) & ~(kMatAlign - 1);
     }
 
     /// The window's experts es[0..n) of `layer` (distinct): the ones held pinned, the others' reads started as demand
@@ -990,6 +995,7 @@ private:
                 if (best < 0 || h < bh) {
                     best = s;
                     bh = h;
+                    if (h == 0.0f && cfg_.decay >= 0.0f) return s;   // (heat_ is non-negative: 0 is the global minimum)
                 }
             }
             s = nx;
@@ -1085,17 +1091,22 @@ private:
         }
         done_cv_.notify_all();
     }
-    // one matrix into its region: unbuffered (the aligned span, the bytes landing at dst + the lead), else buffered
-    // straight to where they belong.  A file whose unbuffered read fails where the buffered one then works (a file
-    // system or a USB bridge that opens with O_DIRECT but refuses its reads) is read buffered from then on
+    // one matrix into its region at aligned = (off % kAlign) & ~(kMatAlign - 1): unbuffered reads the page-aligned span
+    // into dst and shifts down in place only when raw_lead != aligned (0 overhead for already-aligned packs), else
+    // buffered reads straight to dst + aligned.  A file whose unbuffered read fails where the buffered one then works (a
+    // file system or a USB bridge that opens with O_DIRECT but refuses its reads) is read buffered from then on
     bool read(const Job& j, std::vector<os::fd_t>& own, std::vector<char>& tried) {
         const size_t f = (size_t) j.file;
+        const uint64_t raw_lead = j.off % kAlign;
+        const uint64_t aligned = raw_lead & ~(kMatAlign - 1);
+        auto finish_direct = [&]() -> bool {
+            if (raw_lead != aligned) std::memmove(j.dst + aligned, j.dst + raw_lead, (size_t) j.len);
+            counts_.direct_bytes.fetch_add((int64_t) j.len, std::memory_order_relaxed);
+            return true;
+        };
         bool direct_failed = false;
         if (f < files_.direct.size() && files_.direct[f] != os::kBadFd && !no_direct_[f].load(std::memory_order_relaxed)) {
-            if (os::pread_direct(files_.direct[f], j.dst, j.len, j.off)) {
-                counts_.direct_bytes.fetch_add((int64_t) j.len, std::memory_order_relaxed);
-                return true;
-            }
+            if (os::pread_direct(files_.direct[f], j.dst, j.len, j.off)) return finish_direct();
             direct_failed = true;
         }
         if (cfg_.unbuffered && f < files_.paths.size()) {
@@ -1107,13 +1118,10 @@ private:
                 tried[f] = 1;
                 own[f] = os::open_unbuffered(files_.paths[f]);
             }
-            if (own[f] != os::kBadFd && os::pread_unbuffered(own[f], j.dst, j.len, j.off)) {
-                counts_.direct_bytes.fetch_add((int64_t) j.len, std::memory_order_relaxed);
-                return true;
-            }
+            if (own[f] != os::kBadFd && os::pread_unbuffered(own[f], j.dst, j.len, j.off)) return finish_direct();
         }
         const bool ok = f < files_.buf.size() && files_.buf[f] != os::kBadFd &&
-                        os::pread_par(files_.buf[f], j.dst + j.off % kAlign, j.len, j.off);
+                        os::pread_par(files_.buf[f], j.dst + aligned, j.len, j.off);
         if (ok && direct_failed && !no_direct_[f].exchange(true)) {
             counts_.direct_off.fetch_add(1, std::memory_order_relaxed);
             std::fprintf(stderr, "ds4: RAM store: unbuffered reads of file %zu fail - it is read through the page cache\n", f);

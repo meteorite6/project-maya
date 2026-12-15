@@ -106,7 +106,7 @@ bool make_model(const std::string& dir, Model& m) {
 bool same(const Model& m, int layer, int e, int r, const uint8_t* p) {
     const ExpertStore::Geo& g = m.geo[(size_t) layer];
     const uint64_t off = g.off[r] + (uint64_t) e * g.stride[r];
-    if (((uintptr_t) p) % 4096 != off % 4096) return false;   // (the page offset the file's mapping has it at)
+    if (((uintptr_t) p) % 4096 != ((off % 4096) & ~(ExpertStore::kMatAlign - 1))) return false;   // (rounded down to kMatAlign)
     for (uint64_t i = 0; i < g.bytes[r]; ++i)
         if (p[i] != byte_at(g.file[r], off + i)) return false;
     return true;
