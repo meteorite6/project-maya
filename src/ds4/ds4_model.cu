@@ -18695,7 +18695,7 @@ struct Model::Impl {
                     ln_active = ln_job.n > 0 && !ln_job.pooled;
                 }
                 if (ahead_mode > 0 && !rh_lead && !rh_mir() && (!ln_ahead.empty() || !ln_ahead_sm.empty()))
-                    pcie_ahead_ask(li, r, next, T, lc);
+                    pcie_ahead_ask(li, r, next, T, lc, !picks.empty());
                 if (!ln_ahead_sm.empty() && !l.mtp && li == g.nl - 1) lane_ahead_signal_quit();
                 std::sort(picks.begin(), picks.end());
                 for (size_t a = 0; a < picks.size();) {
@@ -18741,6 +18741,9 @@ struct Model::Impl {
                     const double tc = now_ms();
                     if (store && store->covers(l.il)) cpu_experts_store(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
+                    if (lc >= 0 && !l.mtp && li + 1 < g.nl && !ln_ahead_sm.empty() &&
+                        ln_ahead_defer && ln_ahead_gate == AheadGate::cpu)
+                        lane_ahead_mark_cpu_done(l.dev, next);
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
                     if (store && store->counts().misses.load(std::memory_order_relaxed) != misses0) {
@@ -18782,8 +18785,11 @@ struct Model::Impl {
                     st.cpu_ms += now_ms() - tc;
                     st.cpu_experts += nslots;
                     if (l.mtp) st.draft_cpu += nslots;
-                } else if (store && store_ahead && store->covers(l.il)) {
-                    store->cancel_stale(l.il);
+                } else {
+                    if (lc >= 0 && !picks.empty() && !l.mtp && li + 1 < g.nl && !ln_ahead_sm.empty() &&
+                        ln_ahead_defer && ln_ahead_gate == AheadGate::cpu)
+                        lane_ahead_mark_cpu_done(l.dev, next);
+                    if (store && store_ahead && store->covers(l.il)) store->cancel_stale(l.il);
                 }
                 if (lc >= 0) lane_answer(ln_cls[(size_t) lc], lt);
                 if (hon) {
@@ -18917,6 +18923,7 @@ struct Model::Impl {
     std::mutex ln_def_mu;                  // guards ln_def_sto (pinned slots awaiting device sync after timeout)
     std::vector<int> ln_def_sto;
     enum class AheadMode { off = 0, sm = 1, ce = 2 };
+    enum class AheadGate { fetch = 0, cpu = 1, post = 2 };
     struct AheadSm {
         std::mutex mu;   // guards window/slot state below; never held across CUDA syncs or store acquire/unpin
         std::atomic<bool> has_pins{false};
@@ -18941,6 +18948,9 @@ struct Model::Impl {
     };
     std::vector<std::unique_ptr<pcie::AheadPrefetcher>> ln_ahead;   // per-device cross-layer l+1 CE prefetcher
     std::vector<std::unique_ptr<AheadSm>> ln_ahead_sm;              // per-device cross-layer l+1 persistent SM prefetcher
+    AheadGate ln_ahead_gate = AheadGate::cpu;
+    bool ln_ahead_defer = true;
+    int ln_ahead_threads = 64;
     unsigned ln_ahead_win_seq = 0;
     bool ln_ahead_pending = false;          // deferred SM prefetch launch until right before cudaGraphLaunch / post-enqueue
     uint32_t ln_ahead_seen_T[3] = {};       // per ctx-bucket (<1K, 1K..4K-1, >=4K) bitmask of warmed eager window sizes (1..16)
@@ -19132,16 +19142,33 @@ struct Model::Impl {
     static int lane_ahead_cfg_slots() {
         if (lane_ahead_cfg_mode() == AheadMode::off) return 0;
         const char* sv = ds4_env("DS4_PCIE_AHEAD_SLOTS");
-        const int n = (sv != nullptr && sv[0] != '\0') ? std::atoi(sv) : 3;
+        const int n = (sv != nullptr && sv[0] != '\0') ? std::atoi(sv) : 5;
         return std::max(0, std::min(pcie::kAheadMax, n));
     }
     static bool lane_ahead_cfg_defer() {
         const char* v = ds4_env("DS4_PCIE_AHEAD_DEFER");
         return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
     }
+    static AheadGate lane_ahead_cfg_gate() {
+        const char* v = ds4_env("DS4_PCIE_AHEAD_GATE");
+        if (v != nullptr && v[0] != '\0') {
+            if (std::strcmp(v, "fetch") == 0 || std::strcmp(v, "0") == 0) return AheadGate::fetch;
+            if (std::strcmp(v, "cpu") == 0 || std::strcmp(v, "1") == 0) return AheadGate::cpu;
+            if (std::strcmp(v, "post") == 0 || std::strcmp(v, "2") == 0) return AheadGate::post;
+        }
+        return AheadGate::cpu;
+    }
+    static const char* lane_ahead_gate_name(AheadGate g) {
+        return g == AheadGate::post ? "post" : (g == AheadGate::cpu ? "cpu" : "fetch");
+    }
+    static int lane_ahead_cfg_threads() {
+        const char* v = ds4_env("DS4_PCIE_AHEAD_THREADS");
+        if (v == nullptr || v[0] == '\0') return 64;
+        return std::atoi(v) <= 64 ? 64 : 128;
+    }
     static int lane_ahead_cfg_blocks(int sms) {
         const char* v = ds4_env("DS4_PCIE_AHEAD_BLOCKS");
-        const int req = (v != nullptr && v[0] != '\0') ? std::atoi(v) : 16;
+        const int req = (v != nullptr && v[0] != '\0') ? std::atoi(v) : 12;
         const int cap = std::max(1, std::min(64, sms / 2));
         return std::max(1, std::min(cap, req));
     }
@@ -19157,6 +19184,22 @@ struct Model::Impl {
     static bool lane_ahead_cfg_post_enq() {
         const char* v = ds4_env("DS4_PCIE_AHEAD_POST_ENQ");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }
+    void lane_ahead_set_persist_reserve(bool on) const {
+        if (ln_ahead_sm.empty()) return;
+        int cur = 0;
+        const bool have_cur = cudaGetDevice(&cur) == cudaSuccess;
+        if (!have_cur) (void) cudaGetLastError();
+        for (size_t di = 0; di < ln_ahead_sm.size(); ++di) {
+            const AheadSm* sm = ln_ahead_sm[di].get();
+            if (sm == nullptr || !sm->active) continue;
+            if (cudaSetDevice(sm->dev_id) != cudaSuccess) {
+                (void) cudaGetLastError();
+                continue;
+            }
+            gg::iq::set_persist_reserve(on ? sm->blocks : 0);
+        }
+        if (have_cur && cudaSetDevice(cur) != cudaSuccess) (void) cudaGetLastError();
     }
     void lane_ahead_begin_pending() {
         if (!ln_ahead_pending) return;
@@ -19219,6 +19262,17 @@ struct Model::Impl {
                 (void) lane_ahead_sm_reap_locked(*sm, D.apull, reaped, n_reap);
             }
             lane_ahead_unpin(reaped, n_reap);
+        }
+    }
+    // (serve_lane, zero CUDA calls) wake cpu-gated stream_prefetch_kernel once layer `seq`'s CPU experts finish.
+    void lane_ahead_mark_cpu_done(int di, unsigned seq) {
+        if ((size_t) di >= ln_ahead_sm.size() || !ln_ahead_sm[(size_t) di] || !ln_ahead_sm[(size_t) di]->active) return;
+        AheadSm& sm = *ln_ahead_sm[(size_t) di];
+        const LaneDev& D = ln_dev[(size_t) di];
+        std::lock_guard<std::mutex> lk(sm.mu);
+        if (sm.win != 0u && D.apull != nullptr) {
+            std::atomic_thread_fence(std::memory_order_release);
+            *(volatile unsigned*) &D.apull->cpu_done_seq = seq;
         }
     }
     // (serve_lane, zero CUDA calls) release all SMs on D.cs once the last trunk layer's picks are routed/probed.
@@ -19345,12 +19399,15 @@ struct Model::Impl {
             return;
         }
         const bool defer = lane_ahead_cfg_defer();
+        ln_ahead_defer = defer;
         ln_ahead.clear();
         ln_ahead_sm.clear();
         ln_ahead_used.store(0, std::memory_order_relaxed);
         ln_ahead_probes.store(0, std::memory_order_relaxed);
         ln_ahead_hits.store(0, std::memory_order_relaxed);
         if (mode == AheadMode::sm) {
+            ln_ahead_gate = lane_ahead_cfg_gate();
+            ln_ahead_threads = lane_ahead_cfg_threads();
             const unsigned long long timeout_ns = lane_ahead_cfg_timeout_ns();
             ln_ahead_sm.resize(ln_dev.size());
             bool any_sm = false;
@@ -19385,6 +19442,7 @@ struct Model::Impl {
                     warmup_decode(devs[di].st);
                     gg::iq::warmup_decode(devs[di].st);
                     gg::warmup_decode(devs[di].st);
+                    if (defer && ln_ahead_gate == AheadGate::post) pcie::stream_flag_warmup();
                     cudaFuncAttributes fa{};
                     (void) cudaFuncGetAttributes(&fa, write_bc64_kernel);
                     (void) cudaFuncGetAttributes(&fa, write_vs512_kernel);
@@ -19399,11 +19457,13 @@ struct Model::Impl {
                 sm->blocks = ablocks;
                 sm->timeout_ns = timeout_ns;
                 std::fprintf(stderr,
-                             "ds4: PCIe ahead prefetch: CUDA%d %dx%d slots (%.1f MiB), mode=sm blocks=%d fetch_blocks=%d "
-                             "defer=%d timeout=%ums\n",
+                             "ds4: PCIe ahead prefetch: CUDA%d %dx%d slots (%.1f MiB), mode=sm blocks=%d threads=%d "
+                             "fetch_blocks=%d defer=%d gate=%s timeout=%ums\n",
                              devs[di].id, pcie::kAheadBanks, D.ahead_slots,
                              (double) pcie::kAheadBanks * (double) D.ahead_slots * (double) D.stride / 1048576.0,
-                             ablocks, D.fetch_blocks, defer ? 1 : 0, (unsigned) (timeout_ns / 1000000ull));
+                             ablocks, ln_ahead_threads, D.fetch_blocks, defer ? 1 : 0,
+                             defer ? lane_ahead_gate_name(ln_ahead_gate) : "none",
+                             (unsigned) (timeout_ns / 1000000ull));
                 ln_ahead_sm[di] = std::move(sm);
                 any_sm = true;
             }
@@ -19498,8 +19558,9 @@ struct Model::Impl {
             }
             uint8_t* bank0 = D.ahead_vram;
             uint8_t* bank1 = D.ahead_vram + (size_t) D.ahead_slots * D.stride;
+            const unsigned* gate_flag = D.dflag + (ln_ahead_gate == AheadGate::post ? pcie::kPullPost : pcie::kPullDone);
             pcie::stream_prefetch_launch(D.apull_d, win_id, D.adflag, bank0, bank1, D.stride,
-                                         D.dflag + pcie::kPullDone, timeout_ns, blocks, D.cs);
+                                         gate_flag, timeout_ns, blocks, D.cs, ln_ahead_threads);
             if (cudaGetLastError() != cudaSuccess) {
                 std::lock_guard<std::mutex> lk(sm->mu);
                 sm->win = 0u;
@@ -19686,7 +19747,7 @@ struct Model::Impl {
     // (serve_lane, zero CUDA calls) queue top-K unique off-VRAM pinned-RAM experts predicted for layer li + 1
     // into ping-pong bank (li + 1) & 1.  Bank reuse is safe because serve_lane only sees layer li after d.st
     // published li's routing, strictly after layer li - 1's win_experts/moe_down finished reading bank (li + 1) & 1.
-    void pcie_ahead_ask(int li, const Req& r, unsigned seq, int T, int lc) {
+    void pcie_ahead_ask(int li, const Req& r, unsigned seq, int T, int lc, bool has_cpu = false) {
         const int j = li + 1;
         if (li < 0 || j >= g.nl || j >= (int) L.size() || r.na[0] <= 0) return;
         if (T == 1 && tok_ab_off.load(std::memory_order_relaxed)) return;
@@ -19749,7 +19810,7 @@ struct Model::Impl {
             if (a.best_r != b.best_r) return a.best_r < b.best_r;
             return a.e < b.e;
         });
-        const bool defer = lane_ahead_cfg_defer();
+        const bool defer = ln_ahead_defer;
         const bool no_done = ln_no_done.load(std::memory_order_acquire);
         const bool can_sto = ln_zc && store && store->pinned() && !no_done;
         const int bank = j & 1;
@@ -19826,8 +19887,9 @@ struct Model::Impl {
                     sl.done_gen = 0u;
                     sl.ready_mask = 0u;
                     sl.n = (unsigned) cnt;
-                    sl.gate_seq = (defer && lc >= 0 && !no_done && ln_pull != nullptr) ? seq : 0u;
-                    sl.pad = 0u;
+                    const unsigned gseq = (defer && lc >= 0 && !no_done && ln_pull != nullptr) ? seq : 0u;
+                    sl.gate_seq = gseq;
+                    sl.gate_mode = (gseq != 0u && ln_ahead_gate == AheadGate::cpu && has_cpu) ? 1u : 0u;
                     sm->slot_free[bank] = false;
                     sm->slot_gen[bank] = gen;
                     sm->slot_layer[bank] = j;
@@ -27230,12 +27292,14 @@ struct Model::Impl {
                 if (self != nullptr) {
                     self->ln_ahead_pending = false;
                     self->lane_ahead_end_win();
+                    self->lane_ahead_set_persist_reserve(false);
                     self = nullptr;
                 }
             }
             ~AheadWinGuard() { end(); }
         } ahead_guard{ahead_win ? this : nullptr};
         if (ahead_win) {
+            lane_ahead_set_persist_reserve(true);
             if (use_graphs || ahead_post) {
                 ln_ahead_pending = true;   // graphs_run fires right before cudaGraphLaunch; ahead_post right after enqueue
             } else {
@@ -29528,6 +29592,9 @@ struct Model::Impl {
                 prof_mark(d, 4);
                 if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
                 else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                if (lc >= 0 && !l.mtp && l.il + 1 < g.nl && !ln_ahead_sm.empty() &&
+                    ln_ahead_defer && ln_ahead_gate == AheadGate::post)
+                    pcie::stream_flag_set(ln_dev[(size_t) l.dev].dflag + pcie::kPullPost, sq, s);
             } else {   // each distinct expert read once for the window's tokens
                 // the PCIe lane (a layer that streams, ln_win): the window's experts the host streams pulled into this
                 // GPU's slots, their entries into the plan - the grouping below takes them as VRAM ones
@@ -29634,6 +29701,9 @@ struct Model::Impl {
                     }
                     prof_mark(d, has_wait ? 4 : 3);
                 }
+                if (lc >= 0 && !l.mtp && l.il + 1 < g.nl && !ln_ahead_sm.empty() &&
+                    ln_ahead_defer && ln_ahead_gate == AheadGate::post)
+                    pcie::stream_flag_set(ln_dev[(size_t) l.dev].dflag + pcie::kPullPost, sq, s);
             }
             if (mi == 0) st.experts += (int64_t) T * l.k_exp;
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;

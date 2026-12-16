@@ -2643,7 +2643,7 @@ static int rows_a_warp(int max_n, int max_c, bool q6 = false, long long tot_n = 
 // Each 32-element sub-block's two 16-element halves (s0 on 0..15, s1 on 16..31) use exact int32 m16n8k16 dots, then
 // fmaf(xd, fmul_no_fma(dw, (float)(s0 * lo + s1 * hi)), acc) in bit-reversed class order bitrev5(4 * warp + i),
 // matching mv_kernel<kQ6_K>'s lane sums and warp_sum (^16, ^8, ^4, ^2, ^1) FP32 tree bit for bit.
-// DS4_Q6MV_TC (MAYA_DS4_Q6MV_TC): 0 off, 1 for 2..16 cols, 2 (default on sm_80+) for 1..16 cols.
+// DS4_Q6MV_TC (MAYA_DS4_Q6MV_TC): 0 off, 1 (default on sm_80+) for 2..16 cols, 2 for 1..16 cols.
 __device__ __forceinline__ void q6_cp8(void* s, const void* g) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const unsigned sa = (unsigned) __cvta_generic_to_shared(s);
@@ -3767,8 +3767,9 @@ bool persist_plain() {
     return true;
 }
 #if DS4_IQ_PERSIST_BUILD
+static std::atomic<int> g_persist_sub[64];
 // a persistent grid of kernel K for `items` work items: the blocks the current device holds at once (its SMs times
-// K's occupancy, asked once a device), at most one an item
+// K's occupancy, asked once a device), minus any reserved resident helper CTAs, at most one an item
 template <auto K>
 unsigned persist_blocks(long long items) {
     static std::atomic<int> known[64];   // 0: not asked yet, -1: not known (a block an item), else the blocks
@@ -3784,6 +3785,14 @@ unsigned persist_blocks(long long items) {
             }
             v = sms > 0 && per > 0 ? sms * per : -1;
             known[dev].store(v, std::memory_order_relaxed);
+        }
+        if (v > 0) {
+            static const int sub_env = [] {
+                const char* e = std::getenv("DS4_IQ_PERSIST_SUB");
+                return e != nullptr && e[0] != '\0' ? std::atoi(e) : -1;
+            }();
+            const int sub = sub_env >= 0 ? sub_env : g_persist_sub[dev].load(std::memory_order_relaxed);
+            if (sub > 0) v = std::max(1, v - sub);
         }
     }
     return (unsigned) std::max<long long>(1, v > 0 ? std::min<long long>(items, v) : items);
@@ -4329,7 +4338,7 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
         static const int q6_tc = [] {
             const char* e = std::getenv("MAYA_DS4_Q6MV_TC");
             if (e == nullptr) e = std::getenv("DS4_Q6MV_TC");
-            return e == nullptr || e[0] == '\0' ? 2 : std::atoi(e);
+            return e == nullptr || e[0] == '\0' ? 1 : std::atoi(e);
         }();
         static const bool q6_cg16 = [] {
             const char* e = std::getenv("MAYA_DS4_Q6MV_CG16");
@@ -5487,6 +5496,19 @@ void warmup_decode(cudaStream_t s) {
     (void) cudaGetLastError();
 #else
     (void) s;
+#endif
+}
+
+void set_persist_reserve(int ctas) {
+#if DS4_IQ_PERSIST_BUILD
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return;
+    }
+    g_persist_sub[dev].store(ctas > 0 ? ctas : 0, std::memory_order_relaxed);
+#else
+    (void) ctas;
 #endif
 }
 

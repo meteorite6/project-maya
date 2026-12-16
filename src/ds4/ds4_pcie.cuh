@@ -57,15 +57,18 @@ struct Pull {
 //   [kPullPre]                  : pre_ready bitmask mirrored from Pull::pad[0]
 //   [kPullSkip]                 : skip_copy bitmask mirrored from Pull::pad[1] (already-landed VRAM prefetch slots)
 //   [kPullDone]                 : GPU-local done seq written right before Pull::done (zero-PCIe gate for prefetch SM)
+//   [kPullPost]                 : GPU-local post-expert seq written via stream_flag_set (when DS4_PCIE_AHEAD_GATE=post)
 //   [kPullMeta .. kPullFlags-1] : even-aligned 64-bit pointer cache copied once by block 0 from host Pull:
 //                                 src[kSlots], mat[kSlots][3], dst[kSlots] (5 * kSlots uint64 = 10 * kSlots uint32)
 constexpr int kPullCnt = 1 + kSlots * 3;
 constexpr int kPullPre = kPullCnt + 1;
 constexpr int kPullSkip = kPullCnt + 2;
 constexpr int kPullDone = kPullCnt + 3;
-constexpr int kPullMeta = (kPullDone + 2) & ~1;
+constexpr int kPullPost = kPullCnt + 4;
+constexpr int kPullMeta = (kPullPost + 2) & ~1;
 constexpr int kPullMetaU64 = kSlots * 5;
 constexpr int kPullFlags = kPullMeta + kPullMetaU64 * 2;
+static_assert(kPullMeta > kPullPost && (kPullMeta & 1) == 0, "kPullMeta must follow kPullPost and be 8B-aligned");
 
 /// A layer's matrices in its blob: offsets and bytes (each a multiple of 16 when rounded up: the slots' matrices start
 /// 256-aligned, the copy may run into the padding after one)
@@ -101,6 +104,14 @@ __device__ __forceinline__ uint4 pull_ld_u4(const uint4* __restrict__ p) {
     return __ldcs(p);
 #else
     return *p;
+#endif
+}
+
+__device__ __forceinline__ void pull_st_u4(uint4* __restrict__ p, uint4 v) {
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+    __stcs(p, v);
+#else
+    *p = v;
 #endif
 }
 
@@ -263,9 +274,28 @@ inline void stream_fetch_win(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vr
                (unsigned long long*) nullptr, (unsigned long long*) nullptr, kSlots, wplan, T * 8);
 }
 
+__global__ void stream_flag_set_kernel(unsigned* flag, unsigned val) {
+    *((volatile unsigned*) flag) = val;
+    __threadfence();
+}
+/// Write a single GPU-local completion flag on `s` (graph-safe; used when DS4_PCIE_AHEAD_GATE=post).
+inline void stream_flag_set(unsigned* flag, unsigned val, cudaStream_t s) {
+    if (flag == nullptr || s == nullptr) return;
+    graphs::Dyn dyn;
+    raw_launch(stream_flag_set_kernel, 1, 1, 0, s, flag, val);
+}
+/// Eagerly load `stream_flag_set_kernel` on the current device so CUDA lazy loading cannot sync behind `D.cs`.
+inline void stream_flag_warmup() {
+#if !defined(MAYA_USE_HIP)
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, (const void*) stream_flag_set_kernel) != cudaSuccess)
+        (void) cudaGetLastError();
+#endif
+}
+
 constexpr int kAheadBanks = 2;     // ping-pong VRAM banks: bank = target_layer & 1
 constexpr int kAheadMax = 8;       // max prefetched experts per bank
-constexpr int kAheadThreads = 128; // 4 warps/CTA to preserve sm_120 co-resident occupancy on prefetch SMs
+constexpr int kAheadThreads = 128; // default threads/CTA (64 or 128 selectable via stream_prefetch_launch)
 
 /// Host-mapped per-bank descriptor for GPU-side `stream_prefetch_kernel` (zero host CUDA calls during decode).
 struct AheadPullSlot {
@@ -273,8 +303,8 @@ struct AheadPullSlot {
     unsigned done_gen;               // GPU writes == gen after all blocks finish/abort this job
     unsigned ready_mask;             // GPU writes ((1u << (q + 1)) - 1u) after expert q barrier + system fence
     unsigned n;                      // 1..kAheadMax
-    unsigned gate_seq;               // 0 = no gate; else wait until *gate_flag == gate_seq
-    unsigned pad;
+    unsigned gate_seq;               // 0 = no gate; else wait until *gate_flag == gate_seq (and cpu_done_seq if mode 1)
+    unsigned gate_mode;              // 0 = VRAM *gate_flag only (fetch/post); 1 = also wait AheadPull::cpu_done_seq
     unsigned long long dev_mat[kAheadMax][3];   // store->dev_mat_of(sto, r) or zc_mat (16B-aligned)
     unsigned long long dst_off[kAheadMax][3];   // l.lay.trellis[r] (16B-aligned)
     unsigned long long bytes[kAheadMax][3];     // mx_part_bytes(l, r)
@@ -288,7 +318,7 @@ struct AheadPull {
     unsigned win_started;            // GPU: == win_id on block 0 entry
     unsigned exited_win;             // GPU: == win_id on last-block exit (w/ __threadfence_system())
     unsigned timed_out;              // GPU: 1 if window timeout fired (host must zero adflag[0..7] on next sync)
-    unsigned pad;
+    unsigned cpu_done_seq;           // host: seq whose CPU-lane experts finished (written w/ release fence; zeroed at win)
     unsigned long long gpu_jobs, gpu_issued, gpu_landed, gpu_aborted;
     unsigned long long gpu_gate_ns, gpu_copy_ns;
     AheadPullSlot slot[kAheadBanks]; // bank = target_layer & 1
@@ -328,17 +358,17 @@ __device__ __forceinline__ void ahead_copy_mat(const uint4* __restrict__ src, ui
         const uint4 v1 = pull_ld_u4(s + step);
         const uint4 v2 = pull_ld_u4(s + step * 2u);
         const uint4 v3 = pull_ld_u4(s + step * 3u);
-        d[0] = v0;
-        d[step] = v1;
-        d[step * 2u] = v2;
-        d[step * 3u] = v3;
+        pull_st_u4(d, v0);
+        pull_st_u4(d + step, v1);
+        pull_st_u4(d + step * 2u, v2);
+        pull_st_u4(d + step * 3u, v3);
         s += step4;
         d += step4;
         rem -= step4;
     }
 #pragma unroll 1
     while (rem > 0u) {
-        *d = pull_ld_u4(s);
+        pull_st_u4(d, pull_ld_u4(s));
         if (rem <= step) break;
         s += step;
         d += step;
@@ -388,12 +418,16 @@ __device__ __forceinline__ bool ahead_barrier_pub(volatile unsigned* df, unsigne
 }
 
 // Per-window GPU-side prefetcher launched once on high-priority non-blocking `D.cs` (outside graph capture, never
-// `pdl_launch`).  Only block 0 thread 0 polls host-mapped `AheadPull` and VRAM `gate_flag` (`D.dflag + kPullDone`),
-// while all other warps sleep at `__syncthreads()` and blocks 1..B-1 poll `adflag` in L2/GDDR7 only.  `128 * 12 = 1536`
-// matches sm_120 max threads/SM without warning.  Bounded by `timeout_ns` (and `quit_win == win_id`) for TDR safety.
-__global__ void __launch_bounds__(kAheadThreads, 12)
+// `pdl_launch`).  Only block 0 thread 0 polls host-mapped `AheadPull` and VRAM `gate_flag` (`kPullDone` or `kPullPost`),
+// while all other warps sleep at `__syncthreads()` and blocks 1..B-1 poll `adflag` in L2/GDDR7 only.  `kNT = 64` uses
+// `__launch_bounds__(64, 20)` (<= 48 regs/thread, 2 warps = <= 3,072 regs/CTA, preserving 100% occupancy alongside
+// 2×30,720 `PERSIST` `gate_up` and 3×20,480 `Q6_K`/`Q5_K` on sm_120); `kNT = 128` uses `(128, 12)` (`1536` threads/SM).
+// Uses `__ldcs` + `__stcs` (L2 evict-first) so prefetched `l+1` weights do not thrash L2 during `win_experts(l)`.
+template <int kNT>
+__global__ void __launch_bounds__(kNT, kNT <= 64 ? 20 : 12)
 stream_prefetch_kernel(AheadPull* ap, unsigned win_id, unsigned* adflag, uint8_t* bank0, uint8_t* bank1, size_t stride,
                        const volatile unsigned* gate_flag, unsigned long long timeout_ns) {
+    static_assert(kNT >= kAheadMax * 3, "kNT must cover all AheadPullSlot metadata entries");
     __shared__ unsigned long long s_mat[kAheadMax * 3];
     __shared__ unsigned long long s_off[kAheadMax * 3];
     __shared__ unsigned long long s_bytes[kAheadMax * 3];
@@ -454,6 +488,7 @@ stream_prefetch_kernel(AheadPull* ap, unsigned win_id, unsigned* adflag, uint8_t
                     const unsigned n_raw = vp->slot[bank].n;
                     const unsigned n_clamped = n_raw > (unsigned) kAheadMax ? (unsigned) kAheadMax : n_raw;
                     const unsigned gseq = vp->slot[bank].gate_seq;
+                    const unsigned gmode = vp->slot[bank].gate_mode;
                     if (n_clamped == 0u || vp->abort_gen >= gen || (unsigned) (vp->latest_cmd >> 1) != gen ||
                         vp->quit_win == win_id) {
                         if (n_clamped > 0u) vp->gpu_aborted = vp->gpu_aborted + 1ull;
@@ -467,7 +502,17 @@ stream_prefetch_kernel(AheadPull* ap, unsigned win_id, unsigned* adflag, uint8_t
                         const unsigned long long g_dead = gt0 != 0ull ? (gt0 + 20000000ull) : 0ull;   // 20 ms gate cap
                         unsigned gns = 64u;
                         bool g_abort = false;
-                        for (unsigned git = 0u; *gate_flag != gseq; ++git) {
+                        bool f_done = false;
+                        for (unsigned git = 0u;; ++git) {
+                            if (!f_done && *gate_flag == gseq) {
+                                f_done = true;
+                                gns = 64u;
+                            }
+                            if (f_done) {
+                                if (gmode == 0u) break;
+                                const unsigned cd = vp->cpu_done_seq;
+                                if (cd != 0u && (int) (cd - gseq) >= 0) break;
+                            }
                             if ((git & 3u) == 0u) {
                                 if (vp->quit_win == win_id) {
                                     g_abort = true;
@@ -636,8 +681,8 @@ stream_prefetch_kernel(AheadPull* ap, unsigned win_id, unsigned* adflag, uint8_t
 
             if (blockIdx.x == 0 && tid == 0) vp->gpu_issued = vp->gpu_issued + 1ull;
             bool q_valid = gridDim.x <= 0x00010000u;
-            const unsigned step = (unsigned) gridDim.x * (unsigned) kAheadThreads;
-            const unsigned j0 = (unsigned) blockIdx.x * (unsigned) kAheadThreads + (unsigned) tid;
+            const unsigned step = (unsigned) gridDim.x * (unsigned) kNT;
+            const unsigned j0 = (unsigned) blockIdx.x * (unsigned) kNT + (unsigned) tid;
 #pragma unroll 1
             for (unsigned r = 0u; r < 3u && q_valid; ++r) {
                 const unsigned idx = q * 3u + r;
@@ -693,14 +738,10 @@ stream_prefetch_kernel(AheadPull* ap, unsigned win_id, unsigned* adflag, uint8_t
     }
 }
 
-/// Launch `stream_prefetch_kernel` once per decode window on `cs` (never `raw_launch` / `pdl_launch`; outside graph
-/// capture).  Opts into `cudaSharedmemCarveoutMaxShared` once per device so prefetch SMs do not lock out `ST=64`/TC.
-inline void stream_prefetch_launch(AheadPull* ap_dev, unsigned win_id, unsigned* adflag, uint8_t* bank0, uint8_t* bank1,
-                                   size_t stride, const volatile unsigned* gate_flag, unsigned long long timeout_ns,
-                                   int blocks, cudaStream_t cs) {
-    if (ap_dev == nullptr || adflag == nullptr || bank0 == nullptr || bank1 == nullptr || stride == 0 || blocks < 1 ||
-        cs == nullptr)
-        return;
+template <int kNT>
+inline void stream_prefetch_launch_t(AheadPull* ap_dev, unsigned win_id, unsigned* adflag, uint8_t* bank0,
+                                     uint8_t* bank1, size_t stride, const volatile unsigned* gate_flag,
+                                     unsigned long long timeout_ns, int blocks, cudaStream_t cs) {
 #if !defined(MAYA_USE_HIP)
     static std::atomic<uint64_t> carved{0};
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -709,7 +750,7 @@ inline void stream_prefetch_launch(AheadPull* ap_dev, unsigned win_id, unsigned*
         cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
         const uint64_t bit = 1ull << (unsigned) dev;
         if ((carved.load(std::memory_order_acquire) & bit) == 0ull) {
-            if (cudaFuncSetAttribute(stream_prefetch_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+            if (cudaFuncSetAttribute(stream_prefetch_kernel<kNT>, cudaFuncAttributePreferredSharedMemoryCarveout,
                                      cudaSharedmemCarveoutMaxShared) != cudaSuccess)
                 (void) cudaGetLastError();
             carved.fetch_or(bit, std::memory_order_release);
@@ -718,8 +759,23 @@ inline void stream_prefetch_launch(AheadPull* ap_dev, unsigned win_id, unsigned*
         (void) cudaGetLastError();
     }
 #endif
-    stream_prefetch_kernel<<<blocks, kAheadThreads, 0, cs>>>(ap_dev, win_id, adflag, bank0, bank1, stride, gate_flag,
-                                                             timeout_ns);
+    stream_prefetch_kernel<kNT><<<blocks, kNT, 0, cs>>>(ap_dev, win_id, adflag, bank0, bank1, stride, gate_flag,
+                                                        timeout_ns);
+}
+
+/// Launch `stream_prefetch_kernel` once per decode window on `cs` (never `raw_launch` / `pdl_launch`; outside graph
+/// capture).  Opts into `cudaSharedmemCarveoutMaxShared` once per `(variant, device)` so prefetch SMs do not lock out
+/// `ST=64`/TC.  `threads <= 64` selects the 2-warp `kNT=64` variant; otherwise `kNT=128`.
+inline void stream_prefetch_launch(AheadPull* ap_dev, unsigned win_id, unsigned* adflag, uint8_t* bank0, uint8_t* bank1,
+                                   size_t stride, const volatile unsigned* gate_flag, unsigned long long timeout_ns,
+                                   int blocks, cudaStream_t cs, int threads = kAheadThreads) {
+    if (ap_dev == nullptr || adflag == nullptr || bank0 == nullptr || bank1 == nullptr || stride == 0 || blocks < 1 ||
+        cs == nullptr)
+        return;
+    if (threads <= 64)
+        stream_prefetch_launch_t<64>(ap_dev, win_id, adflag, bank0, bank1, stride, gate_flag, timeout_ns, blocks, cs);
+    else
+        stream_prefetch_launch_t<128>(ap_dev, win_id, adflag, bank0, bank1, stride, gate_flag, timeout_ns, blocks, cs);
 }
 
 struct AheadItem {

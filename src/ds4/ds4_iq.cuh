@@ -204,6 +204,11 @@ bool decode_values(int type, const uint8_t* w, int k, int n, float* sub, float* 
 bool persist_on();
 void set_persist(int on);
 
+/// Reserve `ctas` CTA slots from static-strided persistent MoE grids (gate_up / down / light, PS=true) on the current
+/// device while a concurrent resident kernel (e.g. stream_prefetch_kernel) occupies them, avoiding a 2x tail wave from
+/// stranded CTAs.  DS4_IQ_PERSIST_SUB overrides when >= 0 (0 restores full sms * per).
+void set_persist_reserve(int ctas);
+
 /// Pre-load hot decode kernels and apply per-device cudaFuncSetAttribute / occupancy queries on the current device
 /// before launching a concurrent resident kernel (avoids WDDM/lazy-load stalls during decode).  No-op while capturing.
 void warmup_decode(cudaStream_t s);
