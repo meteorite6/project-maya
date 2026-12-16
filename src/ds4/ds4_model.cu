@@ -18742,7 +18742,7 @@ struct Model::Impl {
                     if (store && store->covers(l.il)) cpu_experts_store(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     if (lc >= 0 && !l.mtp && li + 1 < g.nl && !ln_ahead_sm.empty() &&
-                        ln_ahead_defer && ln_ahead_gate == AheadGate::cpu)
+                        ln_ahead_defer && lane_ahead_uses_cpu_gate(ln_ahead_gate))
                         lane_ahead_mark_cpu_done(l.dev, next);
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
@@ -18787,7 +18787,7 @@ struct Model::Impl {
                     if (l.mtp) st.draft_cpu += nslots;
                 } else {
                     if (lc >= 0 && !picks.empty() && !l.mtp && li + 1 < g.nl && !ln_ahead_sm.empty() &&
-                        ln_ahead_defer && ln_ahead_gate == AheadGate::cpu)
+                        ln_ahead_defer && lane_ahead_uses_cpu_gate(ln_ahead_gate))
                         lane_ahead_mark_cpu_done(l.dev, next);
                     if (store && store_ahead && store->covers(l.il)) store->cancel_stale(l.il);
                 }
@@ -18923,7 +18923,7 @@ struct Model::Impl {
     std::mutex ln_def_mu;                  // guards ln_def_sto (pinned slots awaiting device sync after timeout)
     std::vector<int> ln_def_sto;
     enum class AheadMode { off = 0, sm = 1, ce = 2 };
-    enum class AheadGate { fetch = 0, cpu = 1, post = 2 };
+    enum class AheadGate { fetch = 0, cpu = 1, post = 2, hybrid = 3 };
     struct AheadSm {
         std::mutex mu;   // guards window/slot state below; never held across CUDA syncs or store acquire/unpin
         std::atomic<bool> has_pins{false};
@@ -18948,9 +18948,12 @@ struct Model::Impl {
     };
     std::vector<std::unique_ptr<pcie::AheadPrefetcher>> ln_ahead;   // per-device cross-layer l+1 CE prefetcher
     std::vector<std::unique_ptr<AheadSm>> ln_ahead_sm;              // per-device cross-layer l+1 persistent SM prefetcher
-    AheadGate ln_ahead_gate = AheadGate::cpu;
+    AheadGate ln_ahead_gate = AheadGate::fetch;
     bool ln_ahead_defer = true;
-    int ln_ahead_threads = 64;
+    int ln_ahead_threads = 128;
+    int ln_ahead_fetch_n = -1;              // hybrid gate: <0 auto via ln_ahead_min_p, >=0 explicit fetch-gated prefix
+    float ln_ahead_min_p = 0.70f;           // hybrid gate: auto threshold on (1 - miss_p) to start on fetch vs cpu
+    float ln_ahead_drop_p = 0.0f;           // drop tail candidates with (1 - miss_p) < drop_p (0 = keep all)
     unsigned ln_ahead_win_seq = 0;
     bool ln_ahead_pending = false;          // deferred SM prefetch launch until right before cudaGraphLaunch / post-enqueue
     uint32_t ln_ahead_seen_T[3] = {};       // per ctx-bucket (<1K, 1K..4K-1, >=4K) bitmask of warmed eager window sizes (1..16)
@@ -19155,16 +19158,28 @@ struct Model::Impl {
             if (std::strcmp(v, "fetch") == 0 || std::strcmp(v, "0") == 0) return AheadGate::fetch;
             if (std::strcmp(v, "cpu") == 0 || std::strcmp(v, "1") == 0) return AheadGate::cpu;
             if (std::strcmp(v, "post") == 0 || std::strcmp(v, "2") == 0) return AheadGate::post;
+            if (std::strcmp(v, "hybrid") == 0 || std::strcmp(v, "3") == 0) return AheadGate::hybrid;
         }
-        return AheadGate::cpu;
+        return AheadGate::fetch;
     }
+    static bool lane_ahead_uses_cpu_gate(AheadGate g) { return g == AheadGate::cpu || g == AheadGate::hybrid; }
     static const char* lane_ahead_gate_name(AheadGate g) {
-        return g == AheadGate::post ? "post" : (g == AheadGate::cpu ? "cpu" : "fetch");
+        return g == AheadGate::post ? "post" : (g == AheadGate::cpu ? "cpu" : (g == AheadGate::hybrid ? "hybrid" : "fetch"));
     }
     static int lane_ahead_cfg_threads() {
         const char* v = ds4_env("DS4_PCIE_AHEAD_THREADS");
-        if (v == nullptr || v[0] == '\0') return 64;
+        if (v == nullptr || v[0] == '\0') return 128;
         return std::atoi(v) <= 64 ? 64 : 128;
+    }
+    static int lane_ahead_cfg_fetch_n() {
+        const char* v = ds4_env("DS4_PCIE_AHEAD_FETCH_N");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::max(0, std::min(pcie::kAheadMax, std::atoi(v)));
+    }
+    static float lane_ahead_cfg_prob(const char* name, float def) {
+        const char* v = ds4_env(name);
+        if (v == nullptr || v[0] == '\0') return def;
+        return std::max(0.0f, std::min(1.0f, (float) std::atof(v)));
     }
     static int lane_ahead_cfg_blocks(int sms) {
         const char* v = ds4_env("DS4_PCIE_AHEAD_BLOCKS");
@@ -19408,6 +19423,9 @@ struct Model::Impl {
         if (mode == AheadMode::sm) {
             ln_ahead_gate = lane_ahead_cfg_gate();
             ln_ahead_threads = lane_ahead_cfg_threads();
+            ln_ahead_fetch_n = lane_ahead_cfg_fetch_n();
+            ln_ahead_min_p = lane_ahead_cfg_prob("DS4_PCIE_AHEAD_MIN_P", 0.70f);
+            ln_ahead_drop_p = lane_ahead_cfg_prob("DS4_PCIE_AHEAD_DROP_P", 0.0f);
             const unsigned long long timeout_ns = lane_ahead_cfg_timeout_ns();
             ln_ahead_sm.resize(ln_dev.size());
             bool any_sm = false;
@@ -19456,13 +19474,20 @@ struct Model::Impl {
                 sm->dev_id = devs[di].id;
                 sm->blocks = ablocks;
                 sm->timeout_ns = timeout_ns;
+                char hinfo[64] = "";
+                if (defer && ln_ahead_gate == AheadGate::hybrid) {
+                    if (ln_ahead_fetch_n >= 0) std::snprintf(hinfo, sizeof hinfo, " fetch_n=%d", ln_ahead_fetch_n);
+                    else std::snprintf(hinfo, sizeof hinfo, " min_p=%.2f", ln_ahead_min_p);
+                }
+                char dinfo[32] = "";
+                if (ln_ahead_drop_p > 0.0f) std::snprintf(dinfo, sizeof dinfo, " drop_p=%.2f", ln_ahead_drop_p);
                 std::fprintf(stderr,
                              "ds4: PCIe ahead prefetch: CUDA%d %dx%d slots (%.1f MiB), mode=sm blocks=%d threads=%d "
-                             "fetch_blocks=%d defer=%d gate=%s timeout=%ums\n",
+                             "fetch_blocks=%d defer=%d gate=%s%s%s timeout=%ums\n",
                              devs[di].id, pcie::kAheadBanks, D.ahead_slots,
                              (double) pcie::kAheadBanks * (double) D.ahead_slots * (double) D.stride / 1048576.0,
                              ablocks, ln_ahead_threads, D.fetch_blocks, defer ? 1 : 0,
-                             defer ? lane_ahead_gate_name(ln_ahead_gate) : "none",
+                             defer ? lane_ahead_gate_name(ln_ahead_gate) : "none", hinfo, dinfo,
                              (unsigned) (timeout_ns / 1000000ull));
                 ln_ahead_sm[di] = std::move(sm);
                 any_sm = true;
@@ -19810,6 +19835,11 @@ struct Model::Impl {
             if (a.best_r != b.best_r) return a.best_r < b.best_r;
             return a.e < b.e;
         });
+        if (ln_ahead_drop_p > 0.0f) {
+            const float max_miss = 1.0f - ln_ahead_drop_p;
+            while (nc > 0 && cands[nc - 1].miss_p > max_miss + 1e-6f) --nc;
+            if (nc == 0) return;
+        }
         const bool defer = ln_ahead_defer;
         const bool no_done = ln_no_done.load(std::memory_order_acquire);
         const bool can_sto = ln_zc && store && store->pinned() && !no_done;
@@ -19838,6 +19868,7 @@ struct Model::Impl {
             if (skip) return;
             // Acquire/pin outside sm->mu to avoid lock-order inversion with ExpertStore.
             int ex_id[pcie::kAheadMax], ex_sto[pcie::kAheadMax];
+            float ex_hit_p[pcie::kAheadMax];
             unsigned long long dmat[pcie::kAheadMax][3], doff[pcie::kAheadMax][3], dbytes[pcie::kAheadMax][3];
             int cnt = 0;
             bool any_sto = false;
@@ -19846,6 +19877,7 @@ struct Model::Impl {
                 if (NH == 1 && zc_ok(n, e)) {
                     ex_id[cnt] = e;
                     ex_sto[cnt] = -1;
+                    ex_hit_p[cnt] = 1.0f - cands[u].miss_p;
                     for (int q = 0; q < 3; ++q) {
                         dmat[cnt][q] = (unsigned long long) zc_mat(n, e, q);
                         doff[cnt][q] = n.lay.trellis[q];
@@ -19861,6 +19893,7 @@ struct Model::Impl {
                     }
                     ex_id[cnt] = e;
                     ex_sto[cnt] = ss;
+                    ex_hit_p[cnt] = 1.0f - cands[u].miss_p;
                     any_sto = true;
                     for (int q = 0; q < 3; ++q) {
                         dmat[cnt][q] = (unsigned long long) store->dev_mat_of(ss, q);
@@ -19889,7 +19922,21 @@ struct Model::Impl {
                     sl.n = (unsigned) cnt;
                     const unsigned gseq = (defer && lc >= 0 && !no_done && ln_pull != nullptr) ? seq : 0u;
                     sl.gate_seq = gseq;
-                    sl.gate_mode = (gseq != 0u && ln_ahead_gate == AheadGate::cpu && has_cpu) ? 1u : 0u;
+                    unsigned gmode = pcie::kAheadGateFetch;
+                    if (gseq != 0u && has_cpu) {
+                        if (ln_ahead_gate == AheadGate::cpu) {
+                            gmode = pcie::kAheadGateCpu;
+                        } else if (ln_ahead_gate == AheadGate::hybrid) {
+                            int fn = ln_ahead_fetch_n;
+                            if (fn < 0) {
+                                fn = 0;
+                                while (fn < cnt && ex_hit_p[fn] + 1e-6f >= ln_ahead_min_p) ++fn;
+                            }
+                            if (fn <= 0) gmode = pcie::kAheadGateCpu;
+                            else if (fn < cnt) gmode = (unsigned) fn;
+                        }
+                    }
+                    sl.gate_mode = gmode;
                     sm->slot_free[bank] = false;
                     sm->slot_gen[bank] = gen;
                     sm->slot_layer[bank] = j;
@@ -20491,6 +20538,10 @@ struct Model::Impl {
                 const char* v = std::getenv("DS4_WIN_CPU_SLOPE");
                 return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
             }();
+            static const double win_cpu_bias = [] {
+                const char* v = ds4_env("DS4_WIN_CPU_BIAS");
+                return v != nullptr && v[0] != '\0' ? std::atof(v) : 0.0;
+            }();
             static const int disk_ol_env = [] {
                 const char* v = ds4_env("DS4_DISK_OVERLAP");
                 return v != nullptr && v[0] != '\0' ? std::atoi(v) : 0;
@@ -20505,7 +20556,7 @@ struct Model::Impl {
                 if (s_ > 0) pref_extra += (double) (-ex[(size_t) (s_ - 1)].first - 1);
                 const int nc = n_u - s_;
                 const double cpu_eq = (double) nc + win_slope * (total_extra - pref_extra);
-                const double tc = nc > 0 ? pcie::win_cpu_ms(k, cpu_eq, n_cold, disk_ol) : 0.0;
+                const double tc = nc > 0 ? pcie::win_cpu_ms(k, cpu_eq, n_cold, disk_ol) + win_cpu_bias : 0.0;
                 const double tp = s_ > 0 ? k.op + k.p * s_ : 0.0;
                 const double tm = std::fmax(tc, tp) + k.g * s_;
                 if (tm < bt - 1e-9) bt = tm, ns = s_;

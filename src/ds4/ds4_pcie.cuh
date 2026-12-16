@@ -296,6 +296,8 @@ inline void stream_flag_warmup() {
 constexpr int kAheadBanks = 2;     // ping-pong VRAM banks: bank = target_layer & 1
 constexpr int kAheadMax = 8;       // max prefetched experts per bank
 constexpr int kAheadThreads = 128; // default threads/CTA (64 or 128 selectable via stream_prefetch_launch)
+constexpr unsigned kAheadGateFetch = 0u;    // gate_mode: all items wait only on VRAM *gate_flag == gate_seq
+constexpr unsigned kAheadGateCpu = 0xffu;   // gate_mode: all items also wait on AheadPull::cpu_done_seq (fetch_n = 0)
 
 /// Host-mapped per-bank descriptor for GPU-side `stream_prefetch_kernel` (zero host CUDA calls during decode).
 struct AheadPullSlot {
@@ -303,8 +305,10 @@ struct AheadPullSlot {
     unsigned done_gen;               // GPU writes == gen after all blocks finish/abort this job
     unsigned ready_mask;             // GPU writes ((1u << (q + 1)) - 1u) after expert q barrier + system fence
     unsigned n;                      // 1..kAheadMax
-    unsigned gate_seq;               // 0 = no gate; else wait until *gate_flag == gate_seq (and cpu_done_seq if mode 1)
-    unsigned gate_mode;              // 0 = VRAM *gate_flag only (fetch/post); 1 = also wait AheadPull::cpu_done_seq
+    unsigned gate_seq;               // 0 = no gate (gate_mode ignored); else wait until *gate_flag == gate_seq
+    unsigned gate_mode;              // kAheadGateFetch (0): all after *gate_flag; 1..kAheadMax: items 0..gate_mode-1
+                                     // after *gate_flag, rest also wait AheadPull::cpu_done_seq; kAheadGateCpu (0xff):
+                                     // all wait *gate_flag then cpu_done_seq
     unsigned long long dev_mat[kAheadMax][3];   // store->dev_mat_of(sto, r) or zc_mat (16B-aligned)
     unsigned long long dst_off[kAheadMax][3];   // l.lay.trellis[r] (16B-aligned)
     unsigned long long bytes[kAheadMax][3];     // mx_part_bytes(l, r)
@@ -420,8 +424,9 @@ __device__ __forceinline__ bool ahead_barrier_pub(volatile unsigned* df, unsigne
 // Per-window GPU-side prefetcher launched once on high-priority non-blocking `D.cs` (outside graph capture, never
 // `pdl_launch`).  Only block 0 thread 0 polls host-mapped `AheadPull` and VRAM `gate_flag` (`kPullDone` or `kPullPost`),
 // while all other warps sleep at `__syncthreads()` and blocks 1..B-1 poll `adflag` in L2/GDDR7 only.  `kNT = 64` uses
-// `__launch_bounds__(64, 20)` (<= 48 regs/thread, 2 warps = <= 3,072 regs/CTA, preserving 100% occupancy alongside
-// 2×30,720 `PERSIST` `gate_up` and 3×20,480 `Q6_K`/`Q5_K` on sm_120); `kNT = 128` uses `(128, 12)` (`1536` threads/SM).
+// `__launch_bounds__(64, 20)` (<= 48 regs/thread, 2 warps = <= 3,072 regs/CTA, 0 stack; `PERSIST` tail-wave avoidance
+// on sm_120's 4 sub-partitions is enforced by `gg::iq::set_persist_reserve`); `kNT = 128` uses `(128, 12)` (`1536`
+// threads/SM, default).
 // Uses `__ldcs` + `__stcs` (L2 evict-first) so prefetched `l+1` weights do not thrash L2 during `win_experts(l)`.
 template <int kNT>
 __global__ void __launch_bounds__(kNT, kNT <= 64 ? 20 : 12)
@@ -433,7 +438,7 @@ stream_prefetch_kernel(AheadPull* ap, unsigned win_id, unsigned* adflag, uint8_t
     __shared__ unsigned long long s_bytes[kAheadMax * 3];
     __shared__ unsigned long long s_deadline;
     __shared__ unsigned long long s_t_copy0;
-    __shared__ unsigned s_cmd, s_n, s_bank, s_gen, s_go, s_to;
+    __shared__ unsigned s_cmd, s_n, s_bank, s_gen, s_gseq, s_gmode, s_go, s_to;
     __shared__ unsigned s_bar_gen, s_job_gen, s_step_gen, s_last_gen, s_prev_skip;
     __shared__ int s_bar_res;
 
@@ -448,6 +453,8 @@ stream_prefetch_kernel(AheadPull* ap, unsigned win_id, unsigned* adflag, uint8_t
         s_step_gen = 0u;
         s_last_gen = 0u;
         s_prev_skip = 0u;
+        s_gseq = 0u;
+        s_gmode = kAheadGateFetch;
         s_to = 0u;
         if (blockIdx.x == 0) {
             vp->win_started = win_id;
@@ -509,7 +516,7 @@ stream_prefetch_kernel(AheadPull* ap, unsigned win_id, unsigned* adflag, uint8_t
                                 gns = 64u;
                             }
                             if (f_done) {
-                                if (gmode == 0u) break;
+                                if (gmode != kAheadGateCpu) break;
                                 const unsigned cd = vp->cpu_done_seq;
                                 if (cd != 0u && (int) (cd - gseq) >= 0) break;
                             }
@@ -552,6 +559,8 @@ stream_prefetch_kernel(AheadPull* ap, unsigned win_id, unsigned* adflag, uint8_t
                     s_gen = gen;
                     s_bank = bank;
                     s_n = n_clamped;
+                    s_gseq = gseq;
+                    s_gmode = gmode;
                     s_cmd = 1u;
                     vp->gpu_jobs = vp->gpu_jobs + 1ull;
                     s_t_copy0 = pull_clock();
@@ -643,10 +652,39 @@ stream_prefetch_kernel(AheadPull* ap, unsigned win_id, unsigned* adflag, uint8_t
                     const unsigned sg = s_step_gen + 1u;
                     s_step_gen = sg;
                     if (blockIdx.x == 0) {
-                        const unsigned go = (vp->abort_gen >= s_gen || (unsigned) (vp->latest_cmd >> 1) != s_gen ||
-                                             vp->quit_win == win_id || ahead_timed_out(s_deadline))
-                                                ? 0u
-                                                : 1u;
+                        unsigned go = (vp->abort_gen >= s_gen || (unsigned) (vp->latest_cmd >> 1) != s_gen ||
+                                       vp->quit_win == win_id || ahead_timed_out(s_deadline))
+                                          ? 0u
+                                          : 1u;
+                        if (go != 0u && s_gseq != 0u && gate_flag != nullptr && s_gmode >= 1u &&
+                            s_gmode <= (unsigned) kAheadMax && q == s_gmode) {
+                            // Hybrid gate: items 0..s_gmode-1 copied after *gate_flag; wait on CPU lane before tail.
+                            const unsigned long long ct0 = pull_clock();
+                            const unsigned long long c_dead = ct0 != 0ull ? (ct0 + 20000000ull) : 0ull;   // 20 ms cap
+                            unsigned cns = 64u;
+                            for (unsigned cit = 0u;; ++cit) {
+                                const unsigned cd = vp->cpu_done_seq;
+                                if (cd != 0u && (int) (cd - s_gseq) >= 0) break;
+                                if ((cit & 3u) == 0u &&
+                                    (vp->quit_win == win_id || vp->abort_gen >= s_gen ||
+                                     (unsigned) (vp->latest_cmd >> 1) != s_gen || ahead_timed_out(s_deadline) ||
+                                     ahead_timed_out(c_dead))) {
+                                    go = 0u;
+                                    break;
+                                }
+                                pull_nap_backoff(cns);
+                            }
+                            const unsigned long long ct1 = pull_clock();
+                            if (ct1 > ct0) {
+                                const unsigned long long cdt = ct1 - ct0;
+                                vp->gpu_gate_ns = vp->gpu_gate_ns + cdt;
+                                s_t_copy0 = s_t_copy0 + cdt;   // exclude mid-job CPU gate wait from gpu_copy_ns
+                            }
+                            if (go != 0u &&
+                                (vp->quit_win == win_id || vp->abort_gen >= s_gen ||
+                                 (unsigned) (vp->latest_cmd >> 1) != s_gen || ahead_timed_out(s_deadline)))
+                                go = 0u;
+                        }
                         if (go == 0u) vp->gpu_aborted = vp->gpu_aborted + 1ull;
                         s_go = go;
                         df[kAheadStepGo] = go;
