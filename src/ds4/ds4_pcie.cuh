@@ -122,10 +122,12 @@ __device__ __forceinline__ void pull_st_u4(uint4* __restrict__ p, uint4 v) {
 // memory into its slot (vram + i stride; copy 0: the kernels read them where they lie - an integrated GPU); then pick
 // i's slot into plan2[i] (the second gate / up's plan: the streamed picks alone) and plan[i] (the down pass and the sum
 // take a streamed expert as a VRAM one); the last block to finish sets the pull's done
-__global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vram,
+template <int kNT, bool kStcs>
+__global__ void __launch_bounds__(kNT) stream_fetch_kernel(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vram,
                                                            size_t stride, Mats m, int copy, unsigned long long* plan,
                                                            unsigned long long* plan2, int k, unsigned long long* wplan,
                                                            int went) {
+    static_assert(kNT >= kSlots && (kNT % 32) == 0, "stream_fetch_kernel kNT must be a warp multiple >= kSlots");
     __shared__ unsigned long long s_src[kSlots], s_mat[kSlots][3], s_dst[kSlots];
     __shared__ unsigned s_bad[kSlots];
     __shared__ unsigned s_pre, s_skip;
@@ -216,17 +218,30 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
             uint4* __restrict__ dst = (uint4*) (s_dst[i] + m.off[r]);
             const size_t n16 = (m.bytes[r] + 15) / 16;
             size_t j = j0;
+#pragma unroll 1
             for (; j + 3 * step < n16; j += 4 * step) {
                 const uint4 v0 = pull_ld_u4(src + j);
                 const uint4 v1 = pull_ld_u4(src + j + step);
                 const uint4 v2 = pull_ld_u4(src + j + 2 * step);
                 const uint4 v3 = pull_ld_u4(src + j + 3 * step);
-                dst[j] = v0;
-                dst[j + step] = v1;
-                dst[j + 2 * step] = v2;
-                dst[j + 3 * step] = v3;
+                if constexpr (kStcs) {
+                    pull_st_u4(dst + j, v0);
+                    pull_st_u4(dst + j + step, v1);
+                    pull_st_u4(dst + j + 2 * step, v2);
+                    pull_st_u4(dst + j + 3 * step, v3);
+                } else {
+                    dst[j] = v0;
+                    dst[j + step] = v1;
+                    dst[j + 2 * step] = v2;
+                    dst[j + 3 * step] = v3;
+                }
             }
-            for (; j < n16; j += step) dst[j] = pull_ld_u4(src + j);
+#pragma unroll 1
+            for (; j < n16; j += step) {
+                const uint4 v = pull_ld_u4(src + j);
+                if constexpr (kStcs) pull_st_u4(dst + j, v);
+                else dst[j] = v;
+            }
         }
     }
     __syncthreads();
@@ -253,9 +268,11 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
     if (blockIdx.x == 0 && wplan != nullptr)
         for (int e = tid; e < went; e += blockDim.x) {
             const int i = vp->ent[e];
-            if (i < 0 || i >= k || s_src[i] == 0ull || s_bad[i]) continue;
-            const bool sk = ((skip_mask >> i) & 1u) != 0u;
-            wplan[e] = (copy || sk) ? s_dst[i] : s_src[i];
+            const unsigned long long d = (i < 0 || i >= k || s_src[i] == 0ull || s_bad[i])
+                                             ? 0ull
+                                             : ((copy || ((skip_mask >> i) & 1u) != 0u) ? s_dst[i] : s_src[i]);
+            if (plan2 != nullptr) plan2[e] = d;
+            if (d != 0ull) wplan[e] = d;
         }
 }
 
@@ -263,15 +280,137 @@ inline void stream_fetch(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vram, 
                          bool copy, unsigned long long* plan, unsigned long long* plan2, int k, int blocks,
                          cudaStream_t s) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p - the pull's ring slot - and its seq)
-    raw_launch(stream_fetch_kernel, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0, plan, plan2, k,
-               (unsigned long long*) nullptr, 0);
+    raw_launch(stream_fetch_kernel<256, false>, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0, plan,
+               plan2, k, (unsigned long long*) nullptr, 0);
 }
 // (a verify window of T tokens) the streamed experts pulled as above, then their entries' slots into its plan
+// (and, when wplan2 is non-null, into wplan2[0 .. T * 8 - 1] with 0 for non-streamed entries).  Defaults match
+// stream_fetch_kernel<256, false> with 0 dynamic SMEM; `DS4_WIN_VRAM_FIRST=2` may select 64/128/256 threads,
+// `__stcs` stores, and pre-validated `dyn_smem` for exclusive SM isolation.
 inline void stream_fetch_win(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vram, size_t stride, const Mats& m,
-                             bool copy, unsigned long long* wplan, int T, int blocks, cudaStream_t s) {
+                             bool copy, unsigned long long* wplan, int T, int blocks, cudaStream_t s,
+                             unsigned long long* wplan2 = nullptr, int threads = 256, bool stcs = false,
+                             size_t dyn_smem = 0) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p - the pull's ring slot - and its seq)
-    raw_launch(stream_fetch_kernel, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0,
-               (unsigned long long*) nullptr, (unsigned long long*) nullptr, kSlots, wplan, T * 8);
+#define DS4_SFW_LAUNCH(NT, ST)                                                                                     \
+    raw_launch(stream_fetch_kernel<(NT), (ST)>, blocks, (NT), dyn_smem, s, p, seq, dflag, vram, stride, m,         \
+               copy ? 1 : 0, (unsigned long long*) nullptr, wplan2, kSlots, wplan, T * 8)
+    if (threads <= 64) {
+        if (stcs) DS4_SFW_LAUNCH(64, true);
+        else DS4_SFW_LAUNCH(64, false);
+    } else if (threads <= 128) {
+        if (stcs) DS4_SFW_LAUNCH(128, true);
+        else DS4_SFW_LAUNCH(128, false);
+    } else {
+        if (stcs) DS4_SFW_LAUNCH(256, true);
+        else DS4_SFW_LAUNCH(256, false);
+    }
+#undef DS4_SFW_LAUNCH
+}
+inline int stream_fetch_variant_idx(int threads, bool stcs) {
+    return (threads <= 64 ? 0 : (threads <= 128 ? 1 : 2)) * 2 + (stcs ? 1 : 0);
+}
+inline std::atomic<int>& stream_fetch_excl_slot(int vi, int dev) {
+    static std::atomic<int> smem[6][64]{};
+    return smem[vi][dev];
+}
+/// Return the pre-validated exclusive-SM dynamic SMEM size (bytes) cached by `stream_fetch_warmup` for
+/// `(dev, threads, stcs)`, or 0 if disabled/unavailable/HIP (lock-free, zero CUDA API calls during decode).
+inline size_t stream_fetch_excl_smem(int dev, int threads, bool stcs) {
+#if !defined(MAYA_USE_HIP)
+    if (dev < 0 || dev >= 64) return 0;
+    const int v = stream_fetch_excl_slot(stream_fetch_variant_idx(threads, stcs), dev).load(std::memory_order_acquire);
+    return v > 0 ? (size_t) v : 0;
+#else
+    (void) dev;
+    (void) threads;
+    (void) stcs;
+    return 0;
+#endif
+}
+template <int kNT, bool kStcs>
+inline size_t stream_fetch_warmup_t(cudaStream_t s, bool want_excl_sm) {
+#if !defined(MAYA_USE_HIP)
+    static std::atomic<signed char> done[64]{};   // bit 0: warmed+carved, bit 1: excl_sm configured
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    const signed char cur_mask = done[dev].load(std::memory_order_acquire);
+    const signed char need_mask = want_excl_sm ? (signed char) 3 : (signed char) 1;
+    if ((cur_mask & need_mask) == need_mask) return want_excl_sm ? stream_fetch_excl_smem(dev, kNT, kStcs) : 0;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (s == nullptr || cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return want_excl_sm ? stream_fetch_excl_smem(dev, kNT, kStcs) : 0;
+    }
+    if ((cur_mask & 1) == 0) {
+        if (cudaFuncSetAttribute(stream_fetch_kernel<kNT, kStcs>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared) != cudaSuccess)
+            (void) cudaGetLastError();
+        cudaFuncAttributes attr{};
+        if (cudaFuncGetAttributes(&attr, stream_fetch_kernel<kNT, kStcs>) != cudaSuccess) (void) cudaGetLastError();
+    }
+    if (want_excl_sm && (cur_mask & 2) == 0) {
+        int excl_bytes = 0;
+        cudaFuncAttributes attr{};
+        int optin = 0, sm_max = 0;
+        if (cudaFuncGetAttributes(&attr, stream_fetch_kernel<kNT, kStcs>) == cudaSuccess &&
+            cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sm_max, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess &&
+            optin > 0 && sm_max >= 1024) {
+            const int stat = (int) attr.sharedSizeBytes;
+            // Enforce >= 1 KiB reserved margin below sm_max and stay under optin - stat.  Try 256 B under cap first so
+            // < 1 KiB remains on the SM (blocking even 0-user-SMEM kernels like q8_mv_tc_kernel), falling back to a
+            // full 1 KiB margin below cap.
+            const int cap_b = (optin < sm_max - 1024 ? optin : sm_max - 1024) - stat;
+            const int cands[2] = {((cap_b - 256) / 256) * 256, ((cap_b - 1024) / 256) * 256};
+            for (int ci = 0; ci < 2; ++ci) {
+                const int cand = cands[ci];
+                if (cand < 49152 || cand * 2 <= sm_max) continue;
+                if (cudaFuncSetAttribute(stream_fetch_kernel<kNT, kStcs>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         cand) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    continue;
+                }
+                int occ = 0;
+                cudaFuncAttributes attr2{};
+                if (cudaFuncGetAttributes(&attr2, stream_fetch_kernel<kNT, kStcs>) == cudaSuccess &&
+                    attr2.maxDynamicSharedSizeBytes >= cand &&
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, stream_fetch_kernel<kNT, kStcs>, kNT,
+                                                                  (size_t) cand) == cudaSuccess &&
+                    occ == 1) {
+                    excl_bytes = cand;
+                    break;
+                }
+                (void) cudaGetLastError();
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+        stream_fetch_excl_slot(stream_fetch_variant_idx(kNT, kStcs), dev).store(excl_bytes, std::memory_order_release);
+    }
+    done[dev].store((signed char) (cur_mask | need_mask), std::memory_order_release);
+    return want_excl_sm ? stream_fetch_excl_smem(dev, kNT, kStcs) : 0;
+#else
+    (void) s;
+    (void) want_excl_sm;
+    return 0;
+#endif
+}
+/// Eagerly load `stream_fetch_kernel<kNT, kStcs>`, opt into `cudaSharedmemCarveoutMaxShared`, and (when `want_excl_sm`)
+/// configure/validate opt-in dynamic SMEM for 1-CTA/SM exclusive isolation once per `(kNT, kStcs, dev)` on an idle,
+/// non-capturing stream (for `DS4_WIN_VRAM_FIRST=2`, strictly before `stream_prefetch_kernel` launches).
+inline size_t stream_fetch_warmup(cudaStream_t s, int threads = 256, bool stcs = false, bool want_excl_sm = false) {
+    if (threads <= 64)
+        return stcs ? stream_fetch_warmup_t<64, true>(s, want_excl_sm)
+                    : stream_fetch_warmup_t<64, false>(s, want_excl_sm);
+    if (threads <= 128)
+        return stcs ? stream_fetch_warmup_t<128, true>(s, want_excl_sm)
+                    : stream_fetch_warmup_t<128, false>(s, want_excl_sm);
+    return stcs ? stream_fetch_warmup_t<256, true>(s, want_excl_sm)
+                : stream_fetch_warmup_t<256, false>(s, want_excl_sm);
 }
 
 __global__ void stream_flag_set_kernel(unsigned* flag, unsigned val) {

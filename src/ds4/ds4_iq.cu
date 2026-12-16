@@ -3768,31 +3768,37 @@ bool persist_plain() {
 }
 #if DS4_IQ_PERSIST_BUILD
 static std::atomic<int> g_persist_sub[64];
+static std::atomic<int> g_persist_excl_sm[64];
 // a persistent grid of kernel K for `items` work items: the blocks the current device holds at once (its SMs times
-// K's occupancy, asked once a device), minus any reserved resident helper CTAs, at most one an item
+// K's occupancy, asked once a device), minus any excluded whole SMs (`per` CTAs each) and reserved co-resident helper
+// CTAs, at most one an item
 template <auto K>
 unsigned persist_blocks(long long items) {
-    static std::atomic<int> known[64];   // 0: not asked yet, -1: not known (a block an item), else the blocks
+    static std::atomic<int> known[64];   // 0: not asked yet, -1: not known (a block an item), else (sms << 16) | per
     int dev = 0, v = -1;
     if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
-        v = known[dev].load(std::memory_order_relaxed);
-        if (v == 0) {
+        int packed = known[dev].load(std::memory_order_relaxed);
+        if (packed == 0) {
             int sms = 0, per = 0;
             if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
                 cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, K, kThreads, 0) != cudaSuccess) {
                 (void) cudaGetLastError();
                 sms = per = 0;
             }
-            v = sms > 0 && per > 0 ? sms * per : -1;
-            known[dev].store(v, std::memory_order_relaxed);
+            packed = (sms > 0 && per > 0 && sms < 32768 && per < 65536) ? ((sms << 16) | per) : -1;
+            known[dev].store(packed, std::memory_order_relaxed);
         }
-        if (v > 0) {
+        if (packed > 0) {
+            const int sms = packed >> 16;
+            const int per = packed & 0xffff;
             static const int sub_env = [] {
                 const char* e = std::getenv("DS4_IQ_PERSIST_SUB");
                 return e != nullptr && e[0] != '\0' ? std::atoi(e) : -1;
             }();
+            const int excl = sub_env >= 0 ? 0 : g_persist_excl_sm[dev].load(std::memory_order_relaxed);
             const int sub = sub_env >= 0 ? sub_env : g_persist_sub[dev].load(std::memory_order_relaxed);
-            if (sub > 0) v = std::max(1, v - sub);
+            const int eff_sms = excl > 0 ? std::max(0, sms - excl) : sms;
+            v = std::max(1, eff_sms * per - std::max(0, sub));
         }
     }
     return (unsigned) std::max<long long>(1, v > 0 ? std::min<long long>(items, v) : items);
@@ -5509,6 +5515,19 @@ void set_persist_reserve(int ctas) {
     g_persist_sub[dev].store(ctas > 0 ? ctas : 0, std::memory_order_relaxed);
 #else
     (void) ctas;
+#endif
+}
+
+void set_persist_excl_sm(int excl_sms) {
+#if DS4_IQ_PERSIST_BUILD
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return;
+    }
+    g_persist_excl_sm[dev].store(excl_sms > 0 ? excl_sms : 0, std::memory_order_relaxed);
+#else
+    (void) excl_sms;
 #endif
 }
 

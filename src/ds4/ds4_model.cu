@@ -19050,6 +19050,7 @@ struct Model::Impl {
     float ln_ahead_drop_p = 0.0f;           // drop tail candidates with (1 - miss_p) < drop_p (0 = keep all)
     unsigned ln_ahead_win_seq = 0;
     bool ln_ahead_pending = false;          // deferred SM prefetch launch until right before cudaGraphLaunch / post-enqueue
+    bool ln_persist_res_on = false;         // tracks lane_ahead_set_persist_reserve state for two-phase window overlap
     uint32_t ln_ahead_seen_T[3] = {};       // per ctx-bucket (<1K, 1K..4K-1, >=4K) bitmask of warmed eager window sizes (1..16)
     std::atomic<uint64_t> ln_ahead_used{0}, ln_ahead_probes{0}, ln_ahead_hits{0};
     std::function<void(int)> ln_fn;
@@ -19185,7 +19186,8 @@ struct Model::Impl {
                     CK(cudaStreamCreateWithFlags(&D.cs, cudaStreamNonBlocking));
                 }
             }
-            if (!dalloc(d, D.plan2, kPicks, err) || !dalloc(d, D.dflag, pcie::kPullFlags, err) ||
+            static_assert(kWin * kPicks <= pcie::kPullEnt, "window plan2 exceeds pcie::kPullEnt");
+            if (!dalloc(d, D.plan2, std::max(kPicks, kWin * kPicks), err) || !dalloc(d, D.dflag, pcie::kPullFlags, err) ||
                 !dalloc(d, D.cflag, pcie::kPullFlags, err))
                 return false;
             int integ = 0, sms = 0;
@@ -19294,7 +19296,60 @@ struct Model::Impl {
         const char* v = ds4_env("DS4_PCIE_AHEAD_POST_ENQ");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }
-    void lane_ahead_set_persist_reserve(bool on) const {
+    static int win_vram_first_cfg() {
+        static const int v = [] {
+            const char* e = ds4_env("DS4_WIN_VRAM_FIRST");
+            return (e != nullptr && e[0] != '\0') ? std::max(0, std::min(2, std::atoi(e))) : 0;
+        }();
+        return v;
+    }
+    static int win_fetch_ol_blocks_cfg() {
+        static const int v = [] {
+            const char* e = ds4_env("DS4_WIN_FETCH_OL_BLOCKS");
+            return (e != nullptr && e[0] != '\0') ? std::max(1, std::min(128, std::atoi(e))) : 24;
+        }();
+        return v;
+    }
+    static bool win_group_par_cfg() {
+        static const bool v = [] {
+            const char* e = ds4_env("DS4_WIN_GROUP_PAR");
+            return (e != nullptr && e[0] != '\0') ? std::atoi(e) != 0 : (win_vram_first_cfg() > 0);
+        }();
+        return v;
+    }
+    static int win_fetch_threads_cfg() {
+        static const int v = [] {
+            const char* e = ds4_env("DS4_WIN_FETCH_THREADS");
+            if (e == nullptr || e[0] == '\0') return 128;
+            const int n = std::atoi(e);
+            return n <= 64 ? 64 : (n <= 128 ? 128 : 256);
+        }();
+        return v;
+    }
+    static bool win_fetch_stcs_cfg() {
+        static const bool v = [] {
+            const char* e = ds4_env("DS4_WIN_FETCH_STCS");
+            return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+        }();
+        return v;
+    }
+    static bool win_fetch_excl_sm_cfg() {
+        static const bool v = [] {
+            const char* e = ds4_env("DS4_WIN_FETCH_EXCL_SM");
+            return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+        }();
+        return v;
+    }
+    int lane_ahead_active_blocks(int dev_idx) const {
+        if (dev_idx < 0 || (size_t) dev_idx >= ln_ahead_sm.size()) return 0;
+        const AheadSm* sm = ln_ahead_sm[(size_t) dev_idx].get();
+        return (sm != nullptr && sm->active) ? sm->blocks : 0;
+    }
+    int lane_ahead_base_reserve(int dev_idx) const {
+        return ln_persist_res_on ? lane_ahead_active_blocks(dev_idx) : 0;
+    }
+    void lane_ahead_set_persist_reserve(bool on) {
+        ln_persist_res_on = on;
         if (ln_ahead_sm.empty()) return;
         int cur = 0;
         const bool have_cur = cudaGetDevice(&cur) == cudaSuccess;
@@ -19307,6 +19362,7 @@ struct Model::Impl {
                 continue;
             }
             gg::iq::set_persist_reserve(on ? sm->blocks : 0);
+            if (!on) gg::iq::set_persist_excl_sm(0);
         }
         if (have_cur && cudaSetDevice(cur) != cudaSuccess) (void) cudaGetLastError();
     }
@@ -19496,12 +19552,40 @@ struct Model::Impl {
     void lane_ahead_start() {
         const bool hold = lane_env() != nullptr && std::atoi(lane_env()) == 2;
         if (ln_dev.empty() || hold) return;
+        const int wvf = win_vram_first_cfg();
         const AheadMode mode = lane_ahead_cfg_mode();
         const bool usable = ahead_mode > 0 && ln_zc && !rh_lead && !rh_mir() && mode != AheadMode::off &&
                             lane_ahead_cfg_slots() > 0;
         int cur = 0;
         const bool have_cur = cudaGetDevice(&cur) == cudaSuccess;
         if (!have_cur) (void) cudaGetLastError();
+        size_t excl_smem_log = 0;
+#if !defined(MAYA_USE_HIP)
+        if (wvf == 2) {
+            const int f_nt = win_fetch_threads_cfg();
+            const bool f_stcs = win_fetch_stcs_cfg();
+            const bool f_excl = win_fetch_excl_sm_cfg();
+            for (size_t di = 0; di < ln_dev.size(); ++di) {
+                if (!ln_dev[di].on || devs[di].st == nullptr) continue;
+                if (cudaSetDevice(devs[di].id) == cudaSuccess) {
+                    const size_t got = pcie::stream_fetch_warmup(devs[di].st, f_nt, f_stcs, f_excl);
+                    if (excl_smem_log == 0 && got > 0) excl_smem_log = got;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (have_cur && cudaSetDevice(cur) != cudaSuccess) (void) cudaGetLastError();
+        }
+#endif
+        if (wvf == 2)
+            std::fprintf(stderr,
+                         "ds4: window VRAM-first MoE: mode=2 fetch_ol_blocks=%d threads=%d stcs=%d excl_sm=%d "
+                         "(%zu B) group_par=%d\n",
+                         win_fetch_ol_blocks_cfg(), win_fetch_threads_cfg(), win_fetch_stcs_cfg() ? 1 : 0,
+                         win_fetch_excl_sm_cfg() ? 1 : 0, excl_smem_log, win_group_par_cfg() ? 1 : 0);
+        else if (wvf > 0)
+            std::fprintf(stderr, "ds4: window VRAM-first MoE: mode=%d fetch_ol_blocks=%d group_par=%d\n", wvf,
+                         win_fetch_ol_blocks_cfg(), win_group_par_cfg() ? 1 : 0);
         if (!usable) {
             for (size_t di = 0; di < ln_dev.size(); ++di) lane_ahead_free((int) di);
             if (have_cur && cudaSetDevice(cur) != cudaSuccess) (void) cudaGetLastError();
@@ -29682,13 +29766,6 @@ struct Model::Impl {
             }
             if (rh_mir() && lead && !rh_req_out(slot, T, s, err)) return false;
             prof_mark(d, 11);   // (DS4_PROF: FFN hc + router, split from shared expert s1/s2/s3 in stage 2)
-            {
-                x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
-                if (!mv_n(d, js, 2, err, ffn_q8)) return false;
-            }
-            if (!shared_down(d, l, T, FF, err)) return false;
-            ablate_sub(d, d.sh_out, T, wp, l.il, 1, s);
-            prof_mark(d, 2);
             const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
             // (a tensor-parallel group: every member sums its own FF band, so every member adds its own part of the
             //  lane's picks and every member waits for the answer - the lane writes a part a member)
@@ -29699,7 +29776,90 @@ struct Model::Impl {
             //  waits for the helper's sums after this GPU's own experts, not before them; the same sums, WinArgs'
             //  contract)
             const bool rh_late_tok = rh_mir() && lead && rh_late_on() && rh_direct_on(l);
-            if (T == 1 && moe_token_path && !rh_late_tok) {
+            const bool tok_path = T == 1 && moe_token_path && !rh_late_tok;
+            const bool is_mx = lay.fmt == gg::kFmtMXFP4;
+            const int win_lc = !tok_path && ln_win && T <= kWin && lead && nm == 1 && is_mx ? lane_win_class(l.il) : -1;
+            const int win_vf_cfg = win_vram_first_cfg();
+            const bool win_grp_par = win_group_par_cfg();
+            const int win_vf = (win_vf_cfg > 0 && win_lc >= 0 && !l.mtp && !rh_mir() && !late && !lane_m && T > 1 &&
+                                (size_t) l.dev < ln_dev.size() && ln_dev[(size_t) l.dev].plan2 != nullptr &&
+                                (win_vf_cfg == 1 ||
+                                 (!hs && d.st2 != nullptr && d.ol_go != nullptr && d.ol_done != nullptr)))
+                                   ? win_vf_cfg
+                                   : 0;
+            auto run_win_group = [&](unsigned long long* plan_ptr) {
+                graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: glmf's hook journals)
+                gf::MoeWin mw{};
+                mw.plan_ptr = plan_ptr;
+                mw.T = T;
+                mw.k = l.k_exp;
+                mw.grp_ptr = d.grp_ptr;
+                mw.grp_start = d.grp_start;
+                mw.grp_ent = d.grp_ent;
+                mw.n_groups = d.n_groups;
+                gf::moe_win_group(mw, s, win_grp_par);
+            };
+            const bool emit_ev = graphs::t_mode != graphs::Mode::kFill;
+            struct WinOlGuard {
+                cudaStream_t stream = nullptr;
+                cudaEvent_t done = nullptr;
+                bool active = false;
+                void arm(cudaStream_t stream_, cudaEvent_t done_) {
+                    stream = stream_;
+                    done = done_;
+                    active = true;
+                }
+                void finish() { active = false; }
+                ~WinOlGuard() {
+                    if (active && stream != nullptr && done != nullptr &&
+                        cudaStreamWaitEvent(stream, done, 0) != cudaSuccess)
+                        (void) cudaGetLastError();
+                }
+            } win_ol_guard;
+            int win_ol_blocks = 0;
+            int win_ol_excl = 0;
+            if (win_vf == 2) {
+                // Two-phase window overlap (DS4_WIN_VRAM_FIRST=2): group VRAM picks first, then overlap stream_fetch_win
+                // on d.st2 (writing streamed-only LD.plan2 and merging into d.plan_ptr) with s1/s2/s3 and Phase 1 VRAM
+                // experts on s.  Phase 1 never reads d.plan_ptr after d.ol_go; mx_combine_kernel runs after d.ol_done.
+                const LaneDev& LD = ln_dev[(size_t) l.dev];
+                const int f_nt = win_fetch_threads_cfg();
+                const bool f_stcs = win_fetch_stcs_cfg();
+                win_ol_blocks = std::max(1, std::min(LD.fetch_blocks, win_fetch_ol_blocks_cfg()));
+                size_t win_ol_smem = 0;
+                if (win_fetch_excl_sm_cfg()) {
+                    // Deadlock guard: exclusive-SM stream_fetch CTAs cannot co-reside with resident D.cs SMs
+                    // (active_ab); also keep >= 1 SM completely free for concurrent d.st work.
+                    const int free_sms = LD.sms - lane_ahead_active_blocks(l.dev) - 1;
+                    if (free_sms >= 1) {
+                        win_ol_smem = pcie::stream_fetch_excl_smem(d.id, f_nt, f_stcs);
+                        if (win_ol_smem > 0) {
+                            win_ol_blocks = std::min(win_ol_blocks, free_sms);
+                            win_ol_excl = win_ol_blocks;
+                        }
+                    }
+                }
+                run_win_group(d.plan_ptr);
+                prof_mark(d, 7);
+                if (emit_ev) {
+                    CK(cudaEventRecord(d.ol_go, s));
+                    CK(cudaStreamWaitEvent(d.st2, d.ol_go, 0));
+                }
+                pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
+                                       d.plan_ptr, T, win_ol_blocks, d.st2, LD.plan2, f_nt, f_stcs, win_ol_smem);
+                if (emit_ev) {
+                    CK(cudaEventRecord(d.ol_done, d.st2));
+                    win_ol_guard.arm(s, d.ol_done);
+                }
+            }
+            {
+                x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
+                if (!mv_n(d, js, 2, err, ffn_q8)) return false;
+            }
+            if (!shared_down(d, l, T, FF, err)) return false;
+            ablate_sub(d, d.sh_out, T, wp, l.il, 1, s);
+            prof_mark(d, 2);
+            if (tok_path) {
                 const int lc = lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
                 const bool zc_nowait = lc >= 0 && ln_zc_nowait && zc_layer_full(l);
                 if (zc_nowait && !zc_nowait_seen.exchange(true))
@@ -29752,26 +29912,17 @@ struct Model::Impl {
             } else {   // each distinct expert read once for the window's tokens
                 // the PCIe lane (a layer that streams, ln_win): the window's experts the host streams pulled into this
                 // GPU's slots, their entries into the plan - the grouping below takes them as VRAM ones
-                const int lc = ln_win && T <= kWin && lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_win_class(l.il) : -1;
-                if (lc >= 0) {
-                    const LaneDev& LD = ln_dev[(size_t) l.dev];
-                    pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
-                                           d.plan_ptr, T, LD.fetch_blocks, s);
-                    prof_mark(d, 6);
+                const int lc = win_lc;
+                if (win_vf == 0) {
+                    if (lc >= 0) {
+                        const LaneDev& LD = ln_dev[(size_t) l.dev];
+                        pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l),
+                                               !LD.direct, d.plan_ptr, T, LD.fetch_blocks, s);
+                        prof_mark(d, 6);
+                    }
+                    run_win_group(d.plan_ptr);
+                    prof_mark(d, 7);
                 }
-                gf::MoeWin mw;
-                {
-                    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: mw carries the answer's ring slot - glmf's hook journals)
-                    mw.plan_ptr = d.plan_ptr;
-                    mw.T = T;
-                    mw.k = l.k_exp;
-                    mw.grp_ptr = d.grp_ptr;
-                    mw.grp_start = d.grp_start;
-                    mw.grp_ent = d.grp_ent;
-                    mw.n_groups = d.n_groups;
-                    gf::moe_win_group(mw, s);
-                }
-                prof_mark(d, 7);
                 x3::WinArgs wa;
                 wa.grp_ptr = d.grp_ptr;
                 wa.grp_start = d.grp_start;
@@ -29820,9 +29971,64 @@ struct Model::Impl {
                 wa.n_embd = D;
                 wa.n_ff = FF;
                 wa.limit = g.lim;
-                const bool is_mx = lay.fmt == gg::kFmtMXFP4;
+                unsigned win_flags = 0u;
+                if (win_vf > 0) {
+                    x3::WinArgs wa1 = wa;
+                    wa1.plan_ptr = nullptr;
+                    wa1.cpu_part = nullptr;
+                    wa1.cpu_flag = nullptr;
+                    wa1.cpu_picks = nullptr;
+                    wa1.cpu_pmask = nullptr;
+                    wa1.wait_ptr = nullptr;
+                    wa1.out = nullptr;
+                    const LaneDev& LD = ln_dev[(size_t) l.dev];
+                    if (win_vf == 1) {
+                        run_win_group(d.plan_ptr);
+                        prof_mark(d, 7);
+                        if (!gg::win_experts(wa1, s, gg::kWinNoCombine)) {
+                            err = "exl3 win_experts failed";
+                            return false;
+                        }
+                        prof_mark(d, 3);
+                        pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l),
+                                               !LD.direct, d.plan_ptr, T, LD.fetch_blocks, s, LD.plan2);
+                        prof_mark(d, 6);
+                    } else {
+                        struct PersistGuard {
+                            int base = 0;
+                            bool active = false;
+                            void set(int base_, int extra_cta, int excl_sm_) {
+                                base = base_;
+                                active = true;
+                                gg::iq::set_persist_reserve(base_ + extra_cta);
+                                gg::iq::set_persist_excl_sm(excl_sm_);
+                            }
+                            void restore() {
+                                if (active) {
+                                    gg::iq::set_persist_excl_sm(0);
+                                    gg::iq::set_persist_reserve(base);
+                                    active = false;
+                                }
+                            }
+                            ~PersistGuard() { restore(); }
+                        } pg;
+                        pg.set(lane_ahead_base_reserve(l.dev), win_ol_excl > 0 ? 0 : win_ol_blocks, win_ol_excl);
+                        if (!gg::win_experts(wa1, s, gg::kWinNoCombine)) {
+                            err = "exl3 win_experts failed";
+                            return false;
+                        }
+                        pg.restore();
+                        prof_mark(d, 3);
+                        win_ol_guard.finish();
+                        if (emit_ev) CK(cudaStreamWaitEvent(s, d.ol_done, 0));
+                        prof_mark(d, 6);
+                    }
+                    run_win_group(LD.plan2);
+                    prof_mark(d, 7);
+                    win_flags = gg::kWinNoXQuant;
+                }
                 if (!prof_window) {
-                    if (!(is_mx ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
+                    if (!(is_mx ? gg::win_experts(wa, s, win_flags) : x3::win_experts(wa, s))) {
                         err = "exl3 win_experts failed";
                         return false;
                     }
@@ -29839,7 +30045,7 @@ struct Model::Impl {
                     wa.wait_ptr = nullptr;
                     wa.cpu_part = nullptr;
                     wa.cpu_flag = nullptr;
-                    if (!gg::win_experts(wa, s)) {
+                    if (!gg::win_experts(wa, s, win_flags)) {
                         err = "exl3 win_experts failed";
                         return false;
                     }
@@ -29849,7 +30055,7 @@ struct Model::Impl {
                     add_part_rows(d.moe_out, T, D, cpart, cstride, cflag, s);
                 } else {
                     const bool has_wait = wa.wait_ptr != nullptr;
-                    if (!(is_mx ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
+                    if (!(is_mx ? gg::win_experts(wa, s, win_flags) : x3::win_experts(wa, s))) {
                         err = "exl3 win_experts failed";
                         return false;
                     }

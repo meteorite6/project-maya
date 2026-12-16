@@ -96,7 +96,9 @@ void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s);
 /// roles' types in lay.gg_type, see expert_type).
 void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
-bool win_experts(const x3::WinArgs& a, cudaStream_t s);
+constexpr unsigned kWinNoCombine = 1u;   // stop after down into a.part (skip wait_ptr and combine; a.out may be null)
+constexpr unsigned kWinNoXQuant = 2u;    // reuse sc->xq/xd from a prior win_experts call on the same stream & a.x
+bool win_experts(const x3::WinArgs& a, cudaStream_t s, unsigned flags = 0u);
 void set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
                  cudaStream_t s, const uint16_t* x16 = nullptr, const uint8_t* x8 = nullptr,
                  const float* x8_sc = nullptr);   // (x16: x's rows_f16, ldx apart; x8/x8_sc: optional FP8 E4M3 rows)

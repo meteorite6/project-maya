@@ -208,6 +208,10 @@ void set_persist(int on);
 /// device while a concurrent resident kernel (e.g. stream_prefetch_kernel) occupies them, avoiding a 2x tail wave from
 /// stranded CTAs.  DS4_IQ_PERSIST_SUB overrides when >= 0 (0 restores full sms * per).
 void set_persist_reserve(int ctas);
+/// Exclude `excl_sms` whole SMs (each holding `per` CTAs of K) from persistent MoE grids on the current device:
+/// `grid = max(1, (sms - excl_sms) * per - sub)` (used for `DS4_WIN_FETCH_EXCL_SM=1`).  Ignored when
+/// `DS4_IQ_PERSIST_SUB >= 0`.
+void set_persist_excl_sm(int excl_sms);
 
 /// Pre-load hot decode kernels and apply per-device cudaFuncSetAttribute / occupancy queries on the current device
 /// before launching a concurrent resident kernel (avoids WDDM/lazy-load stalls during decode).  No-op while capturing.
