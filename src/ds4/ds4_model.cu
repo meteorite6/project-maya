@@ -1625,7 +1625,10 @@ struct Model::Impl {
     int max_drafts = std::getenv("DS4_DSPARK_MAX") ? std::atoi(std::getenv("DS4_DSPARK_MAX")) : 0;
     // DS4_DSPARK_LAZY=0: the drafter's head, markov steps and confidences on every row of its block (else only the
     // rows the round's cut can still keep - the same drafts and confidences, bit for bit)
-    bool draft_lazy = !(std::getenv("DS4_DSPARK_LAZY") != nullptr && std::atoi(std::getenv("DS4_DSPARK_LAZY")) == 0);
+    bool draft_lazy = [] {
+        const char* v = ds4_env("DS4_DSPARK_LAZY");
+        return !(v != nullptr && v[0] != '\0' && std::atoi(v) == 0);
+    }();
     std::FILE* dump_d = std::getenv("DS4_DSPARK_DUMP") ? std::fopen(std::getenv("DS4_DSPARK_DUMP"), "wb") : nullptr;
     float* h_dump = nullptr;          // (the dump's pinned copies: each block's stream, each block's ring)
     uint16_t* h_dump_ring = nullptr;
@@ -7593,7 +7596,7 @@ struct Model::Impl {
         }
         // Direct zero-copy DMA from CUDA-pinned RAM ExpertStore (bypasses c.stage, IoQueue, memcpy, and c.lc)
         if (!in_ram && store_flow && store_reads(l, e)) {
-            const int sto = store->acquire(l.il, e);
+            const int sto = store->acquire(l.il, e, /*touch_policy=*/false);
             if (sto >= 0) {
                 it.sto = sto;
                 if (store->is_pinned_slot(sto) && !(down_part && l.nm > 1)) {
@@ -8025,7 +8028,7 @@ struct Model::Impl {
                 // (the RAM store holds a file item's expert: copied out of its slot by io as a RAM-tier one is - the
                 //  same bytes, no read - and pinned until the copy has landed; DS4_STORE_FLOW=0: read as before)
                 if (it.sto < 0 && store_flow && it.ram == nullptr && it.hsrc == nullptr && it.keep == nullptr && store_reads(l, it.e))
-                    it.sto = store->acquire(l.il, it.e);
+                    it.sto = store->acquire(l.il, it.e, /*touch_policy=*/false);
                 const bool sto_contig = it.sto >= 0 && l.nm == 1 && !it.dpart &&
                                         l.lay.trellis[2] + mx_part_bytes(l, 2) <= c.stage_stride;
                 uint8_t* const sb0 = sb;
@@ -10390,7 +10393,19 @@ struct Model::Impl {
         }
         if (!has_weights) c.expert_weight.clear();
         c.pin_large_first = store_env("DS4_STORE_PIN_LARGE", 1.0) != 0;
-        if (store_mtp && !lane_mtp_pin()) {
+        const int pin_prio_mode = (int) store_env("DS4_STORE_PIN_PRIO", 0.0);
+        if (pin_prio_mode == 1) {
+            // Gain-per-byte priority: pin smaller, higher-PCIe-gain trunk classes (e.g. 6.91/7.65 MB) above 9.12 MB
+            // MTP (when DS4_MTP_PIN/DS4_MTP_STREAM=1) and 9.49-10.23 MB trunk classes so any unpinned tail lands on
+            // the largest, lowest-gain-per-byte class instead of 6.91 MB.
+            const bool mtp_pin = lane_mtp_pin();
+            c.layer_pin_prio.assign(n_geo, 0.0f);
+            for (const Layer& l : L) {
+                if (l.il < 0 || (size_t) l.il >= n_geo || geo[(size_t) l.il].n_exp == 0) continue;
+                if (l.mtp && !mtp_pin) continue;
+                c.layer_pin_prio[(size_t) l.il] = 1e9f / (float) std::max<size_t>(1, l.blob);
+            }
+        } else if (store_mtp && !lane_mtp_pin()) {
             // MTP layers are CPU-lane only by default (not PCIe-streamed): give them priority 0 so they never displace
             // trunk layers from the CUDA pin budget (they still reside in the unpinned store tail).
             c.layer_pin_prio.assign(n_geo, 0.0f);
@@ -10399,6 +10414,9 @@ struct Model::Impl {
                 c.layer_pin_prio[(size_t) l.il] = c.pin_large_first ? (float) std::max<size_t>(1, l.blob) : 1.0f;
             }
         }
+        c.prior_heat_scale = (float) std::max(0.0, store_env("DS4_STORE_PRIOR_HEAT", 0.0));
+        c.prior_heat_cap = (float) std::max(0.0, store_env("DS4_STORE_PRIOR_CAP", 4.0));
+        c.prob_frac = (float) std::max(0.0, std::min(0.9, store_env("DS4_STORE_PROB_FRAC", 0.0)));
         if (ds4_env("DS4_STORE_WAIT_SPIN_US") != nullptr)
             c.wait_spin_us = std::max(0, (int) store_env("DS4_STORE_WAIT_SPIN_US", 150.0));
         c.guess_reserve = (size_t) std::max(0.0, store_env("DS4_STORE_GUESS_RESERVE", 0.0));
@@ -10422,12 +10440,16 @@ struct Model::Impl {
         store_ahead_rank = std::max(0, std::min(kAhead1, (int) store_env("DS4_STORE_AHEAD_RANK", 3.0)));
         store_flow = store_env("DS4_STORE_FLOW", 1.0) != 0;
         const double avg_sb = store->slots_max() > 0 ? (double) store->budget_bytes() / (double) store->slots_max() : 0.0;
+        char extra_cfg[128] = {};
+        if (c.prior_heat_scale > 0.0f || c.prob_frac > 0.0f || pin_prio_mode == 1)
+            std::snprintf(extra_cfg, sizeof extra_cfg, ", prior=%.2g/%.2g prob=%.2f pin_prio=%d",
+                          (double) c.prior_heat_scale, (double) c.prior_heat_cap, (double) c.prob_frac, pin_prio_mode);
         std::fprintf(stderr, "ds4: RAM store (--ssd-cache): up to %zu experts across %zu size classes (avg %.1f MB, %.1f GB; "
-                             "the CPU lane reads %zu in place), %s, %d readers, %s%s; below %.1f GB of free RAM it gives RAM back\n",
+                             "the CPU lane reads %zu in place), %s, %d readers, %s%s%s; below %.1f GB of free RAM it gives RAM back\n",
                      store->slots_max(), store->num_classes(), avg_sb / 1e6, store->budget_bytes() / 1e9, lane,
                      c.policy == ExpertStore::kLfu ? "lfu" : "lru", c.readers,
                      direct ? "reads past the page cache" : "reads through the page cache (no unbuffered handle)",
-                     has_weights ? ", weighted share/byte" : "", c.floor / 1e9);
+                     has_weights ? ", weighted share/byte" : "", extra_cfg, c.floor / 1e9);
         if (store_env("DS4_STORE_PRELOAD", 1.0) != 0) {
             std::vector<std::pair<int, int>> list;
             for (const auto& x : hot)
@@ -15421,22 +15443,94 @@ struct Model::Impl {
         }();
         return ms;
     }
-    bool settle_on() const { return settle_ms() > 0.0 && o.expert_cache && !cache_ths.empty(); }
+    static double store_settle_mb() {
+        static const double mb = [] {
+            const char* v = ds4_env("DS4_STORE_SETTLE_MB");
+            return v != nullptr && v[0] != '\0' ? std::max(0.0, std::atof(v)) : 0.0;
+        }();
+        return mb;
+    }
+    bool vram_settle_on() const { return settle_ms() > 0.0 && o.expert_cache && !cache_ths.empty(); }
+    bool store_settle_on() const { return store_settle_mb() > 0.0 && store != nullptr; }
+    bool settle_on() const { return vram_settle_on() || store_settle_on(); }
+    struct StoreWarmDn {
+        int layer, e;
+        uint32_t dn;
+    };
+    std::vector<StoreWarmDn> store_warm_dn;
     std::vector<uint32_t> prof_run0;   // (the profile before the run)
     void settle_learn() {
         if (prof_run0.size() != prof.size()) return;
+        const bool vram_on = vram_settle_on();
+        const bool sto_on = store_settle_on();
+        if (!vram_on && !sto_on) return;
+        std::vector<uint8_t> in_sto;
         for (Layer& l : L) {
-            if (l.mtp || l.heat.size() < (size_t) l.n_exp || l.slot.size() < (size_t) l.n_exp) continue;
+            if (l.mtp || l.slot.size() < (size_t) l.n_exp) continue;
+            const bool l_vram = vram_on && l.heat.size() >= (size_t) l.n_exp;
+            const bool l_sto = sto_on && store->covers(l.il);
+            if (!l_vram && !l_sto) continue;
+            if (l_sto) store->has_layer(l.il, in_sto);
             const size_t o0 = (size_t) l.il * g.n_exp;
             for (int e = 0; e < l.n_exp; ++e) {
                 const uint32_t dn = prof[o0 + (size_t) e] - prof_run0[o0 + (size_t) e];
                 if (dn == 0) continue;
-                l.heat[(size_t) e] += (float) dn;
-                if (l.slot[(size_t) e] < 0 && !held_out(l, e)) l.cpu_hits.push_back(e);
+                if (l_vram) {
+                    l.heat[(size_t) e] += (float) dn;
+                    if (l.slot[(size_t) e] < 0 && !held_out(l, e)) l.cpu_hits.push_back(e);
+                }
+                if (l_sto && store_reads(l, e)) {
+                    store->note_heat(l.il, e, (float) std::min<uint32_t>(dn, 8u));
+                    if (dn >= 2 && (size_t) e < in_sto.size() && in_sto[(size_t) e] == 0)
+                        store_warm_dn.push_back({l.il, e, dn});
+                }
             }
         }
     }
     void cache_settle() {
+        if (store_settle_on() && !store_warm_dn.empty()) {
+            // Queue top prompt-recurring cold trunk experts onto ExpertStore's lowest-priority warm_q_ before the
+            // VRAM settle loop so background NVMe reads overlap with cache_settle + seed_drafter + draft_().
+            struct Ranked {
+                double score;
+                int layer, e;
+            };
+            std::vector<Ranked> rk;
+            rk.reserve(store_warm_dn.size());
+            for (const StoreWarmDn& w : store_warm_dn) {
+                const Layer& l = L[(size_t) w.layer];
+                bool recent = false;
+                const int* lp = (l.last_picks_pin != nullptr && l.last_picks_w > 0)
+                                    ? l.last_picks_pin
+                                    : (!l.last_picks.empty() ? l.last_picks.data() : nullptr);
+                const int lpw = (l.last_picks_pin != nullptr && l.last_picks_w > 0)
+                                    ? l.last_picks_w
+                                    : (int) (l.last_picks.size() / kPicks);
+                if (lp != nullptr && lpw > 0) {
+                    for (int t = 0; t < lpw && !recent; ++t)
+                        for (int i = 0; i < l.k_exp; ++i)
+                            if (lp[(size_t) t * kPicks + i] == w.e) { recent = true; break; }
+                }
+                const double sc = ((double) w.dn * (recent ? 2.0 : 1.0)) / (double) std::max<size_t>(1, l.blob);
+                rk.push_back({sc, w.layer, w.e});
+            }
+            std::stable_sort(rk.begin(), rk.end(), [](const Ranked& a, const Ranked& b) {
+                if (a.score != b.score) return a.score > b.score;
+                if (a.layer != b.layer) return a.layer < b.layer;
+                return a.e < b.e;
+            });
+            std::vector<std::pair<int, int>> list;
+            list.reserve(rk.size());
+            for (const Ranked& x : rk) list.push_back({x.layer, x.e});
+            const size_t nq = store->warm_async(list, (size_t) (store_settle_mb() * 1e6), 0.10f);
+            store_warm_dn.clear();
+            if (o.verbose && nq > 0)
+                std::fprintf(stderr, "ds4: RAM store after the prompt: %zu cold experts queued (DS4_STORE_SETTLE_MB=%.0f)\n",
+                             nq, store_settle_mb());
+        } else {
+            store_warm_dn.clear();
+        }
+        if (!vram_settle_on()) return;
         const double t0 = now_ms();
         const int64_t s0 = st.swaps;
         int rounds = 0;
@@ -19885,7 +19979,7 @@ struct Model::Impl {
                     }
                     ++cnt;
                 } else if (can_sto && store_reads(n, e)) {
-                    const int ss = store->acquire(j, e);
+                    const int ss = store->acquire(j, e, /*touch_policy=*/false, /*pinned_only=*/true);
                     if (ss < 0) continue;
                     if (store->dev_mat_of(ss, 0) == 0ull) {
                         store->unpin(ss);
@@ -19988,7 +20082,7 @@ struct Model::Impl {
                 }
                 ++job.n;
             } else if (can_sto && store_reads(n, e)) {
-                const int ss = store->acquire(j, e);
+                const int ss = store->acquire(j, e, /*touch_policy=*/false, /*pinned_only=*/true);
                 if (ss < 0) continue;
                 if (store->dev_mat_of(ss, 0) == 0ull || store->mat_of(ss, 0) == nullptr) {
                     store->unpin(ss);
@@ -20202,7 +20296,7 @@ struct Model::Impl {
             int sto_s = -1;
             if (on && !skip && !zc && l != nullptr && se != nullptr && store && store->pinned() &&
                 !ln_no_done.load(std::memory_order_acquire) && store_reads(*l, se[i])) {
-                const int ss = store->acquire(l->il, se[i]);
+                const int ss = store->acquire(l->il, se[i], /*touch_policy=*/true, /*pinned_only=*/true);
                 if (ss >= 0) {
                     if (store->dev_mat_of(ss, 0) != 0ull) {
                         sto_s = ss;
@@ -20303,6 +20397,8 @@ struct Model::Impl {
                 const int i = pk_.second % kPicks;
                 const unsigned long long hp = (i >= 0 && i < pcie::kSlots) ? find_hit(pk_.first) : 0ull;
                 if (hp != 0ull) {
+                    if (store && store_reads(l, pk_.first) && !(NH == 1 && zc_ok(l, pk_.first)))
+                        store->touch(l.il, pk_.first);
                     se[i] = pk_.first;
                     lt.mask |= 1u << i;
                     skip_mask |= 1u << i;
@@ -20390,6 +20486,7 @@ struct Model::Impl {
                     lt.mask |= 1u << i;
                     if (hp != 0ull) {
                         // Forced-lane parity test: keep exact GPU assignment while reusing the landed prefetch copy.
+                        if (store && store_reads(l, e) && !(NH == 1 && zc_ok(l, e))) store->touch(l.il, e);
                         skip_mask |= 1u << i;
                         dst[i] = hp;
                         ++n_land;
@@ -20584,6 +20681,8 @@ struct Model::Impl {
             }
             picks.swap(keep);
             for (int h = 0; h < n_land; ++h) {
+                if (store && store_reads(l, landed[h].expert) && !(NH == 1 && zc_ok(l, landed[h].expert)))
+                    store->touch(l.il, landed[h].expert);
                 se[h] = landed[h].expert;
                 lt.mask |= 1u << h;
                 skip_mask |= 1u << h;
@@ -26022,7 +26121,8 @@ struct Model::Impl {
             std::vector<char> used(devs.size(), 0);
             for (const Job& j : jobs) {
                 Layer& l = L[(size_t) j.layer];
-                const int s_sto = (l.nm == 1 && store->covers(l.il)) ? store->acquire(l.il, j.e) : -1;
+                const int s_sto =
+                    (l.nm == 1 && store->covers(l.il)) ? store->acquire(l.il, j.e, /*touch_policy=*/false) : -1;
                 if (s_sto < 0) {
                     rest.push_back(j);
                     continue;
@@ -26248,7 +26348,7 @@ struct Model::Impl {
     // Maya-S from an NVMe, after 4K tokens: 2.8 tokens/s the first 64, 8.0 the next.  Only the page cache sees it.
     void warm_after(int n) {
         static const int wmin = std::getenv("DS4_WARM_MIN") ? std::atoi(std::getenv("DS4_WARM_MIN")) : 512;
-        if (!file_experts || n < wmin || L.empty() || L[0].lay.fmt != gg::kFmtMXFP4) return;
+        if (!views || !file_experts || n < wmin || L.empty() || L[0].lay.fmt != gg::kFmtMXFP4) return;
         if (devs.size() > 1 && std::getenv("DS4_WARM_GB") == nullptr) return;   // (one GPU's, by default)
         const uint64_t avail = ram_room();
         double gb = avail == ~uint64_t{0} ? 8.0 : std::min(32.0, std::max(0.0, ((double) avail - (double) ram_margin()) / 2e9));
@@ -26271,12 +26371,13 @@ struct Model::Impl {
                 for (int i = 0; i < l.k_exp; ++i) {
                     const int e = l.last_picks[(size_t) t * kPicks + i];
                     if (e < 0 || e >= l.n_exp || seen[(size_t) l.il * 1024 + e] || l.slot[(size_t) e] >= 0 ||
-                        (!l.ram.empty() && l.ram[(size_t) e] >= 0) || helper_owned(l, e))
+                        (!l.ram.empty() && l.ram[(size_t) e] >= 0) || helper_owned(l, e) || mx_mat(l, e, 0) == nullptr)
                         continue;
                     seen[(size_t) l.il * 1024 + e] = 1;
                     w.push_back({l.il, e});
                 }
             }
+        if (w.empty()) return;
         warm_stop.store(false);
         warm_th = std::thread([this, w = std::move(w), budget = gb * 1e9] {
             const double t0 = now_ms();
@@ -26309,6 +26410,8 @@ struct Model::Impl {
     void warm_end() {
         warm_stop.store(true);
         if (warm_th.joinable()) warm_th.join();
+        if (store) (void) store->cancel_warm();
+        store_warm_dn.clear();
     }
 
     // the first layer of a long prompt's second half (forward_chunks' two passes), or -1: the first with compress ratio 1

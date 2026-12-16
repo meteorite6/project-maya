@@ -39,7 +39,39 @@ public:
     static constexpr int kBuckets = 4;
     static constexpr int kBands = 3;   // the cost-aware window's context bands (< 8K, < 64K, longer)
 
+    /// Opt-in renewal-reward mode (maya-ds4's DS4_DRAFT_COST=2). Off by default so DraftPolicy(max_t) stays bit-for-bit
+    /// identical to DS4_DRAFT_COST=1 and the lookup policy shared with mm3 / generate.
+    struct RenewalCfg {
+        bool enabled = false;
+        double cost_rho = 0.92;      // per-round forgetting factor for coupled affine ridge stats
+        double slope_prior = 1.0;    // prior ratio b / a on x_t = kShape[t] - 1.0 (1.0 == kShape)
+        double slope_kappa = 3.0;    // scale-invariant ridge penalty kappa * (b - slope_prior * a)^2
+        double resid_alpha = 0.08;   // EMA step for per-size relative residual around the affine curve
+        double resid_prior = 12.0;   // shrinkage pseudo-count pulling per-size residual toward 0
+        double resid_clip = 0.25;    // clamp relative residual to [-resid_clip, +resid_clip]
+        double outlier = 1.6;        // steady upper cap (x predicted affine cost)
+        double outlier_warmup = 2.0; // upper cap during the first 4 rounds after on_prompt()
+        double outlier_lo = 2.0;     // lower clamp (predicted affine cost / outlier_lo)
+        double outlier_w = 0.25;     // sample weight when clamped
+        double prompt_keep = 0.20;   // on_prompt(): retained fraction of ridge / residual / lambda weight
+        double lam_alpha = 0.05;     // steady EMA step for ratio-of-EMAs throughput lambda = E[tok] / E[ms]
+        double odds_decay = 0.985;   // per-cell decay for the acceptance table
+        double platt_intercept = 0.0;// prior calibration sigmoid(intercept + slope * logit(c)) (0, 1 = identity)
+        double platt_slope = 1.0;
+        double prior_pool = 2.0;     // pseudo-count anchoring pooled PAVA bins to their midpoints
+        double prior_pos = 6.0;      // pseudo-count shrinking (pos, bin) toward the pooled PAVA curve
+        double probe_frac = 0.70;    // probe an unsure larger size when q >= probe_frac * lambda * dC
+        double stale_rounds = 64.0;  // rounds without a sample after which a size's residual is ignored
+        int warmup_rounds = 6;       // rounds of myopic ratio before Dinkelbach lambda activates
+    };
+
     explicit DraftPolicy(int max_t, double margin = 0.03);
+    void set_renewal(const RenewalCfg& cfg);
+    bool renewal() const { return renewal_.enabled; }
+    /// Soft-decay coupled cost, residual, and throughput weights at a new request / prompt boundary (renewal mode only).
+    void on_prompt();
+    /// Current long-run throughput estimate E[tok] / E[ms] in the active band (0 until warmed up or renewal off).
+    double lambda() const;
 
     struct Pick {
         bool lookup = false;
@@ -81,7 +113,8 @@ public:
     void plan(const double* const* q, const int* len, const int* cap, int n, int max_rows, int fixed_rows,
               double fixed_tokens, int* rows) const;
     /// After a round or step of the cost-aware window: its rows in all and its time (the drafting included).
-    void observe_cost(int rows, double ms);
+    /// `committed_tokens` (> 0): tokens committed in that round/step (updates renewal-reward lambda when enabled).
+    void observe_cost(int rows, double ms, double committed_tokens = 0.0);
     /// After a block drafter's window: its drafts' confidences, how many were verified, how many held.
     void observe_drafts(const float* conf, int offered, int accepted);
     /// The measured cost of every size, by band: "ctx<8K: 1:41.8(12) 2:44.0(30) ..." (the log's line; empty: none).
@@ -97,16 +130,30 @@ private:
 
     static constexpr int kOddsPos = 8, kOddsBins = 10;   // accept_rate's table: draft position x confidence tenth
 
+    struct RBand {
+        double s00 = 0.0, s01 = 0.0, s11 = 0.0, sy0 = 0.0, sy1 = 0.0;   // discounted ridge stats on (1, kShape[t]-1)
+        double lam_tok = 0.0, lam_ms = 0.0, lam_n = 0.0;                // ratio-of-EMAs throughput estimate
+        int prompt_rounds = 0;                                          // rounds observed since last on_prompt()
+        std::array<double, kMaxT + 1> resid{}, rn{};                    // relative residual & weight per size
+    };
+    void affine_fit(int band, double& a, double& b) const;
+    void renewal_costs(int band, double out[kMaxT + 1]) const;
+    void rebuild_pool();
+
     int max_t_;
     double margin_;
+    RenewalCfg renewal_{};
     int band_ = 0;                                         // (0 unless set_context moved it)
     double rounds_ = 0;                                    // observe_cost() calls so far
     std::array<std::array<double, kMaxT + 1>, kBands> cost_{}, cost_n_{};   // round ms by band and window size
     std::array<std::array<double, kMaxT + 1>, kBands> last_{};              // the round each size was last measured
+    std::array<RBand, kBands> rb_{};
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kBuckets> win_{};                   // lookup windows, decayed (trust())
     std::array<std::array<double, kOddsBins>, kOddsPos> held_{}, seen_{};   // block drafts held / verified, decayed
+    std::array<double, kOddsBins> p_pool_{};
+    bool pool_ready_ = false;
 };
 
 }  // namespace maya::spec

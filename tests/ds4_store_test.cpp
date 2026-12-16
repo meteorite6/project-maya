@@ -725,6 +725,254 @@ void test_pin_and_runtime_drain(const Model& m) {
     EXPECT(unmap_calls.load() == 3 && !st.pinned() && !st.has_pinned(0, 0));
 }
 
+void test_prior_heat(const Model& m) {
+    ExpertStore probe;
+    ExpertStore::Cfg cp;
+    cp.budget = (size_t) 1 << 30;
+    cp.readers = 1;
+    std::string err;
+    EXPECT(probe.init(cp, m.geo, m.plain, err));
+    const size_t sb = probe.slot_bytes();
+
+    ExpertStore::Cfg c;
+    c.budget = 4 * sb;
+    c.chunk_slots = 4;
+    c.policy = ExpertStore::kLfu;
+    c.readers = 2;
+    c.prior_heat_scale = 2.0f;
+    c.prior_heat_cap = 4.0f;
+    // Non-zero sorted: {1, 2, 10, 100}, upper median (idx 2) = 10 -> seeded: {4.0 (cap), 2.0, 0.4, 0.2, 0, 0, 0, 0}.
+    c.expert_weight.resize(m.geo.size());
+    c.expert_weight[0] = {100.0f, 10.0f, 2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    ExpertStore st;
+    EXPECT(st.init(c, m.geo, m.plain, err));
+    EXPECT(st.heat(0, 0) > 3.99f && st.heat(0, 0) < 4.01f);
+    EXPECT(st.heat(0, 1) > 1.99f && st.heat(0, 1) < 2.01f);
+    EXPECT(st.heat(0, 2) > 0.39f && st.heat(0, 2) < 0.41f);
+    EXPECT(st.heat(0, 3) > 0.19f && st.heat(0, 3) < 0.21f);
+    EXPECT(st.heat(0, 4) == 0.0f);
+
+    EXPECT(st.preload({{0, 0}, {0, 1}, {0, 2}, {0, 3}}, 0) == 4);
+    // With prior-seeded heat > 0 and guess_reserve == 0, kGuessEvictCold must not evict preloaded experts.
+    EXPECT(!st.guess(0, 4, ExpertStore::kGuessEvictCold));
+    // Cold 1-hit misses evict the lowest-seeded preloaded experts (3 then 2), then the oldest 1-hit miss (4).
+    ask(st, m, 0, {4});   // heat 1.0 -> evicts 3 (0.2)
+    EXPECT(!st.has(0, 3) && st.has(0, 0) && st.has(0, 1) && st.has(0, 2));
+    ask(st, m, 0, {5});   // heat 1.0 -> evicts 2 (0.4)
+    EXPECT(!st.has(0, 2) && st.has(0, 0) && st.has(0, 1) && st.has(0, 4));
+    ask(st, m, 0, {6});   // heat 1.0 -> evicts 4 (1.0, oldest), keeping hot preloaded 0 (4.0) and 1 (2.0)
+    EXPECT(!st.has(0, 4) && st.has(0, 0) && st.has(0, 1) && st.has(0, 5) && st.has(0, 6));
+
+    // note_heat adds positive finite delta without decay, ignoring non-positive/NaN values.
+    st.note_heat(0, 7, 0.0f);
+    st.note_heat(0, 7, -3.0f);
+    EXPECT(st.heat(0, 7) == 0.0f);
+    st.note_heat(0, 7, 5.0f);
+    EXPECT(st.heat(0, 7) > 4.99f && st.heat(0, 7) < 5.01f);
+    ask(st, m, 0, {7});   // heat 6.0 -> evicts 5 (1.0)
+    EXPECT(!st.has(0, 5) && st.has(0, 7) && st.has(0, 0) && st.has(0, 1));
+}
+
+void test_s3fifo_probation(const Model& m) {
+    ExpertStore probe;
+    ExpertStore::Cfg cp;
+    cp.budget = (size_t) 1 << 30;
+    cp.readers = 1;
+    std::string err;
+    EXPECT(probe.init(cp, m.geo, m.plain, err));
+    const size_t sb = probe.slot_bytes();
+
+    {   // Scan protection (prob_cap = 1 of 4) + 2nd-hit promotion to main.
+        ExpertStore::Cfg c;
+        c.budget = 4 * sb;
+        c.chunk_slots = 4;
+        c.policy = ExpertStore::kLfu;
+        c.readers = 2;
+        c.prior_heat_scale = 2.0f;
+        c.prior_heat_cap = 4.0f;
+        c.prob_frac = 0.25f;
+        c.expert_weight.resize(m.geo.size());
+        c.expert_weight[0] = {10.0f, 10.0f, 10.0f, 10.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ExpertStore st;
+        EXPECT(st.init(c, m.geo, m.plain, err));
+        EXPECT(st.preload({{0, 0}, {0, 1}, {0, 2}, {0, 3}}, 0) == 4);   // order: head 3,2,1,0 tail (all main, heat 2)
+        // Scan 4,5,6,7: only 3 is evicted from main; 0,1,2 stay protected while 4->5->6 churn in the 1 probation slot.
+        for (int e : {4, 5, 6, 7}) ask(st, m, 0, {e});
+        EXPECT(st.has(0, 0) && st.has(0, 1) && st.has(0, 2) && !st.has(0, 3) && st.has(0, 7));
+        EXPECT(!st.has(0, 4) && !st.has(0, 5) && !st.has(0, 6));
+        // 2nd hit promotes 7 from probation to main; boost 7 above 0,1,2 and verify next scan does not evict 7.
+        const std::vector<uint8_t> hit7 = ask(st, m, 0, {7});
+        EXPECT(hit7.size() == 1 && hit7[0] == ExpertStore::kHit);
+        st.note_heat(0, 7, 10.0f);
+        ask(st, m, 1, {0});   // enters probation, evicts oldest main (2)
+        ask(st, m, 1, {1});   // evicts (1,0) from probation
+        EXPECT(st.has(0, 0) && st.has(0, 1) && !st.has(0, 2) && st.has(0, 7) && !st.has(1, 0) && st.has(1, 1));
+    }
+    {   // Ghost-window hit admits directly to main even when heat < 2.0; ghost expiry returns to probation.
+        ExpertStore::Cfg c;
+        c.budget = 4 * sb;
+        c.chunk_slots = 4;
+        c.policy = ExpertStore::kLfu;
+        c.readers = 2;
+        c.prob_frac = 0.25f;   // prob_cap = 1, ghost window = nmax = 4
+        c.decay = 0.5f;
+        c.decay_every = 1;     // keeps layer-0 heats < 2.0 across asks so ghost window decides admission
+        ExpertStore st;
+        EXPECT(st.init(c, m.geo, m.plain, err));
+        EXPECT(st.preload({{1, 0}, {1, 1}, {1, 2}, {1, 3}}, 0) == 4);
+        st.note_heat(1, 0, 10.0f);
+        st.note_heat(1, 1, 10.0f);
+        st.note_heat(1, 2, 10.0f);
+        st.note_heat(1, 3, 5.0f);
+        ask(st, m, 0, {0});   // prob, evicts (1,3)
+        ask(st, m, 0, {1});   // prob, evicts (0,0) -> ghost[(0,0)]=1, seq=1
+        // Re-ask (0,0): heat < 2.0, ghost hit -> admitted to main, evicting lowest-heat (0,1) -> ghost[(0,1)]=2, seq=2.
+        ask(st, m, 0, {0});
+        EXPECT(st.heat(0, 0) < 2.0f && st.has(0, 0) && !st.has(0, 1));
+        st.note_heat(0, 0, 100.0f);
+        // If (0,0) had wrongly entered probation, asking (0,2) would evict (0,0) despite heat 100.
+        ask(st, m, 0, {2});   // prob, evicts (1,2) (oldest heat 10)
+        EXPECT(st.has(0, 0) && !st.has(1, 2) && st.has(0, 2));
+        // Expire ghost[(0,1)] = 2 via 4 probation evictions -> seq reaches 6 (6 - 2 == 4, expired).
+        for (int e : {3, 4, 5, 6}) ask(st, m, 0, {e});
+        ask(st, m, 0, {1});   // ghost expired -> enters probation (evicts (0,6))
+        st.note_heat(0, 1, 100.0f);
+        ask(st, m, 0, {7});   // because (0,1) is in probation (n_prob >= 1), (0,1) is evicted despite heat 100
+        EXPECT(!st.has(0, 1) && st.has(0, 7) && st.has(0, 0));
+    }
+}
+
+void test_begin_protects_live_guess(const Model& m) {
+    Mk k;
+    k.slots = 2;
+    k.chunk = 2;
+    k.policy = ExpertStore::kLfu;
+    k.readers = 2;
+    k.direct = false;
+    ExpertStore st;
+    EXPECT(make_store(m, k, st));
+    EXPECT(st.guess(1, 2));
+    EXPECT(wait_for([&] { return st.has(1, 2); }));   // heat 0, live guess for layer 1
+    ask(st, m, 0, {0});                               // heat 1, non-guess
+    // Miss on (1,5) comes before hit on (1,2): for_layer=1 must protect live guess (1,2) and evict (0,0) instead.
+    const int es[2] = {5, 2};
+    ExpertStore::Hold h;
+    st.begin(1, es, 2, h);
+    EXPECT(h.st[0] == ExpertStore::kMiss && h.st[1] == ExpertStore::kHit);
+    EXPECT(st.counts().guess_used.load() == 1 && st.counts().guess_wasted.load() == 0);
+    std::vector<int> out;
+    while (st.next(h, out, true)) {
+    }
+    st.release(h);
+    EXPECT(!st.has(0, 0) && st.has(1, 5) && st.has(1, 2));
+}
+
+void test_acquire_spec_and_touch(const Model& m) {
+    constexpr uintptr_t kDevXor = 0x200000000000ull;
+    ExpertStore probe;
+    ExpertStore::Cfg cp;
+    cp.budget = (size_t) 1 << 30;
+    cp.readers = 1;
+    std::string err;
+    EXPECT(probe.init(cp, m.geo, m.plain, err));
+    const size_t sb = probe.slot_bytes();
+
+    {   // pinned_only + touch=false leave policy/counters untouched
+        ExpertStore::Cfg c;
+        c.budget = 2 * sb;
+        c.chunk_slots = 1;
+        c.pin_budget = 1 * sb;
+        c.policy = ExpertStore::kLfu;
+        c.readers = 2;
+        c.map_chunk = [](void* p, size_t) -> uint8_t* { return (uint8_t*) ((uintptr_t) p ^ kDevXor); };
+        ExpertStore st;
+        EXPECT(st.init(c, m.geo, m.plain, err));
+        EXPECT(st.preload({{0, 0}, {0, 1}}, 0) == 2);   // (0,0) pinned, (0,1) unpinned
+        EXPECT(st.acquire(0, 1, true, true) < 0);       // unpinned rejected without touching heat/hits
+        EXPECT(st.heat(0, 1) == 0.0f && st.counts().hits.load() == 0);
+        const int s0 = st.acquire(0, 0, false, true);
+        EXPECT(s0 >= 0 && st.heat(0, 0) == 0.0f && st.counts().hits.load() == 0);
+        if (s0 >= 0) st.unpin(s0);
+        st.touch(0, 0);
+        EXPECT(st.heat(0, 0) > 0.99f && st.counts().hits.load() == 1);
+    }
+    {   // touch=false preserves guess flag until touch() promotes it
+        ExpertStore::Cfg c;
+        c.budget = 2 * sb;
+        c.chunk_slots = 2;
+        c.pin_budget = 2 * sb;
+        c.policy = ExpertStore::kLfu;
+        c.readers = 2;
+        c.map_chunk = [](void* p, size_t) -> uint8_t* { return (uint8_t*) ((uintptr_t) p ^ kDevXor); };
+        ExpertStore st;
+        EXPECT(st.init(c, m.geo, m.plain, err));
+        EXPECT(st.guess(0, 1));
+        EXPECT(wait_for([&] { return st.has_pinned(0, 1); }));
+        const int s1 = st.acquire(0, 1, false, true);
+        EXPECT(s1 >= 0 && st.counts().guess_used.load() == 0 && st.counts().hits.load() == 0 && st.heat(0, 1) == 0.0f);
+        if (s1 >= 0) st.unpin(s1);
+        st.touch(0, 1);
+        EXPECT(st.counts().guess_used.load() == 1 && st.counts().hits.load() == 0 && st.heat(0, 1) > 0.99f);
+        st.touch(0, 1);
+        EXPECT(st.counts().guess_used.load() == 1 && st.counts().hits.load() == 1 && st.heat(0, 1) > 1.99f);
+    }
+}
+
+void test_warm_queue_and_cancel(const Model& m) {
+    {   // Priority demand > guess > warm, cancel_stale ignores warm, cancel_warm drops only queued warm, begin promotes.
+        Gate gate;
+        Mk k;
+        k.slots = 16;
+        k.readers = 1;
+        k.direct = false;
+        k.gate = &gate;
+        ExpertStore st;
+        EXPECT(make_store(m, k, st));
+        gate.close(0, 0);
+        EXPECT(st.warm_async({{0, 0}, {0, 1}, {0, 2}, {2, 3}}) == 4);
+        EXPECT(st.counts().warmed.load() == 4);
+        EXPECT(wait_for([&] { return gate.count() == 1; }));   // (0,0) mat 0 in flight
+        EXPECT(st.guess(0, 4));
+        EXPECT(st.cancel_stale(0) == 1);   // drops (0,4) only, not queued warm (0,1)/(0,2)
+        EXPECT(st.guess(2, 5));
+        EXPECT(st.cancel_warm() == 3);     // drops (0,1),(0,2),(2,3); keeps in-flight (0,0) and guess (2,5)
+        EXPECT(st.counts().warm_cancelled.load() == 3);
+        EXPECT(st.warm_async({{1, 6}, {1, 7}}) == 2);
+        const int d = 7;
+        ExpertStore::Hold h;
+        st.begin(1, &d, 1, h);   // promotes (1,7) from warm_q_ to demand_q_
+        EXPECT(h.st[0] == ExpertStore::kMiss);
+        gate.open(0, 0);
+        std::vector<int> out;
+        while (st.next(h, out, true)) {
+        }
+        EXPECT(h.st[0] == ExpertStore::kHit);
+        st.release(h);
+        EXPECT(wait_for([&] { return gate.count() == 12 && st.has(1, 6) && st.has(0, 0); }));
+        const std::vector<ExpertStore::ReadNote> n = gate.seen();
+        EXPECT(n[0].layer == 0 && n[0].e == 0 && !n[0].guess);
+        for (int i = 1; i <= 3; ++i) EXPECT(n[(size_t) i].layer == 1 && n[(size_t) i].e == 7 && !n[(size_t) i].guess);
+        for (int i = 4; i <= 6; ++i) EXPECT(n[(size_t) i].layer == 2 && n[(size_t) i].e == 5 && n[(size_t) i].guess);
+        for (int i = 7; i <= 8; ++i) EXPECT(n[(size_t) i].layer == 0 && n[(size_t) i].e == 0 && !n[(size_t) i].guess);
+        for (int i = 9; i <= 11; ++i) EXPECT(n[(size_t) i].layer == 1 && n[(size_t) i].e == 6 && !n[(size_t) i].guess);
+        EXPECT(!st.has(0, 1) && !st.has(0, 2) && !st.has(2, 3) && !st.has(0, 4) && st.has(2, 5));
+    }
+    {   // max_bytes, deduplication, and max_class_frac caps
+        Mk k;
+        k.slots = 10;
+        k.chunk = 2;
+        k.readers = 2;
+        k.direct = false;
+        ExpertStore st;
+        EXPECT(make_store(m, k, st));
+        const size_t eb = (size_t) (kBytes[0] + kBytes[1] + kBytes[2]);
+        EXPECT(st.warm_async({{0, 0}, {0, 0}, {0, 1}, {0, 2}}, 2 * eb) == 2);
+        EXPECT(st.warm_async({{0, 4}, {0, 5}, {0, 6}}, 0, 0.2f) == 2);
+        EXPECT(wait_for([&] { return st.has(0, 0) && st.has(0, 1) && st.has(0, 4) && st.has(0, 5); }));
+        EXPECT(!st.has(0, 2) && !st.has(0, 6));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -751,6 +999,11 @@ int main(int argc, char** argv) {
     test_put(m);
     test_size_classes(dir);
     test_pin_and_runtime_drain(m);
+    test_prior_heat(m);
+    test_s3fifo_probation(m);
+    test_begin_protects_live_guess(m);
+    test_acquire_spec_and_touch(m);
+    test_warm_queue_and_cancel(m);
     if (failures == 0) std::fprintf(stderr, "ds4_store_test: ALL OK\n");
     else std::fprintf(stderr, "ds4_store_test: %d FAILED\n", failures);
     return failures == 0 ? 0 : 1;

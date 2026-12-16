@@ -336,8 +336,8 @@ constexpr int kAheadBarCnt = 0;
 constexpr int kAheadBarGen = 1;
 constexpr int kAheadJobGen = 2;
 constexpr int kAheadCmd = 3;       // 0 = idle, 1 = run job, 2 = quit
-constexpr int kAheadStepGen = 4;
-constexpr int kAheadStepGo = 5;    // 1 = copy next expert, 0 = abort remaining experts of current job
+constexpr int kAheadStepGen = 4;   // packed (step_gen << 1) | go (1 = copy next expert, 0 = abort job)
+constexpr int kAheadStepGo = 5;    // monotone aborted job_gen (0 = none; intra-expert r=1,2 abort latch)
 constexpr int kAheadCurN = 6;
 constexpr int kAheadCurBank = 7;
 constexpr int kAheadMeta = 8;      // even-aligned uint64 cache: dev_mat[24], dst_off[24], bytes[24]
@@ -380,45 +380,52 @@ __device__ __forceinline__ void ahead_copy_mat(const uint4* __restrict__ src, ui
     }
 }
 
-// Monotonic cross-block barrier with deadline guard.  When `pub_ptr != nullptr`, the last arriving block publishes
+// Monotonic cross-block barrier with deadline guard and intra-expert abort consensus.  When `pub_ptr != nullptr` and
+// the current `job_gen` was not aborted (`df[kAheadStepGo] < job_gen`), the last arriving block publishes
 // `*pub_ptr = pub_val` with system-scope fences *before* releasing waiting blocks (so block 0 cannot observe completion
-// and set `done_gen` before `ready_mask` is visible to the host).  Returns false on deadline timeout.
-__device__ __forceinline__ bool ahead_barrier_pub(volatile unsigned* df, unsigned* raw_df, unsigned bar_gen,
-                                                  unsigned long long deadline, volatile unsigned* pub_ptr,
-                                                  unsigned pub_val, int& s_res) {
+// and set `done_gen` before `ready_mask` is visible to the host).  Returns 0 on timeout, -1 if aborted, >0 if clean.
+__device__ __forceinline__ int ahead_barrier_pub(volatile unsigned* df, unsigned* raw_df, unsigned bar_gen,
+                                                 unsigned job_gen, unsigned long long deadline,
+                                                 volatile unsigned* pub_ptr, unsigned pub_val, int& s_res) {
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence();
         if (ahead_timed_out(deadline)) {
             s_res = 0;
         } else if (atomicAdd(&raw_df[kAheadBarCnt], 1u) == gridDim.x - 1u) {
+            __threadfence();
             df[kAheadBarCnt] = 0u;
-            if (pub_ptr != nullptr) {
+            const bool aborted = df[kAheadStepGo] >= job_gen;
+            if (!aborted && pub_ptr != nullptr) {
                 __threadfence_system();
                 *pub_ptr = pub_val;
                 __threadfence_system();
             } else {
                 __threadfence();
             }
-            df[kAheadBarGen] = bar_gen;
+            df[kAheadBarGen] = (bar_gen << 1) | (aborted ? 1u : 0u);
             __threadfence();
-            s_res = 2;
+            s_res = aborted ? -1 : 2;
         } else {
             unsigned ns = 32u;
+            unsigned bv = 0u;
             int r = 1;
-            while (df[kAheadBarGen] != bar_gen) {
+            while (((bv = df[kAheadBarGen]) >> 1) != bar_gen) {
                 if (ahead_timed_out(deadline)) {
                     r = 0;
                     break;
                 }
                 pull_nap_backoff(ns);
             }
-            if (r != 0) __threadfence();
+            if (r != 0) {
+                __threadfence();
+                if ((bv & 1u) != 0u) r = -1;
+            }
             s_res = r;
         }
     }
     __syncthreads();
-    return s_res != 0;
+    return s_res;
 }
 
 // Per-window GPU-side prefetcher launched once on high-priority non-blocking `D.cs` (outside graph capture, never
@@ -687,13 +694,12 @@ stream_prefetch_kernel(AheadPull* ap, unsigned win_id, unsigned* adflag, uint8_t
                         }
                         if (go == 0u) vp->gpu_aborted = vp->gpu_aborted + 1ull;
                         s_go = go;
-                        df[kAheadStepGo] = go;
-                        __threadfence();
-                        df[kAheadStepGen] = sg;
+                        df[kAheadStepGen] = (sg << 1) | go;
                         __threadfence();
                     } else {
                         unsigned ns = 32u;
-                        while (df[kAheadStepGen] != sg) {
+                        unsigned sv = 0u;
+                        while ((int) (((sv = df[kAheadStepGen]) >> 1) - sg) < 0) {
                             if (ahead_timed_out(s_deadline)) {
                                 s_to = 1u;
                                 break;
@@ -702,7 +708,7 @@ stream_prefetch_kernel(AheadPull* ap, unsigned win_id, unsigned* adflag, uint8_t
                         }
                         if (s_to == 0u) {
                             __threadfence();
-                            s_go = df[kAheadStepGo];
+                            s_go = ((sv >> 1) == sg) ? (sv & 1u) : 0u;
                         }
                     }
                 }
@@ -723,6 +729,23 @@ stream_prefetch_kernel(AheadPull* ap, unsigned win_id, unsigned* adflag, uint8_t
             const unsigned j0 = (unsigned) blockIdx.x * (unsigned) kNT + (unsigned) tid;
 #pragma unroll 1
             for (unsigned r = 0u; r < 3u && q_valid; ++r) {
+                if (r > 0u) {
+                    // Abort remaining matrices (up/down) if probe(l+1) already fired; barrier below enforces consensus
+                    // so ready_mask is never published for a partial expert.
+                    __syncthreads();
+                    if (tid == 0) {
+                        if (blockIdx.x == 0 && df[kAheadStepGo] < s_job_gen &&
+                            (vp->abort_gen >= s_gen || (unsigned) (vp->latest_cmd >> 1) != s_gen ||
+                             vp->quit_win == win_id || ahead_timed_out(s_deadline))) {
+                            df[kAheadStepGo] = s_job_gen;
+                            __threadfence();
+                            vp->gpu_aborted = vp->gpu_aborted + 1ull;
+                        }
+                        s_go = df[kAheadStepGo] < s_job_gen ? 1u : 0u;
+                    }
+                    __syncthreads();
+                    if (s_go == 0u) break;
+                }
                 const unsigned idx = q * 3u + r;
                 const unsigned long long by = s_bytes[idx];
                 if (by == 0ull) continue;
@@ -743,15 +766,16 @@ stream_prefetch_kernel(AheadPull* ap, unsigned win_id, unsigned* adflag, uint8_t
             __syncthreads();
             volatile unsigned* pub = q_valid ? &vp->slot[s_bank].ready_mask : nullptr;
             const unsigned mask = (1u << (q + 1u)) - 1u;
-            if (!ahead_barrier_pub(df, adflag, s_bar_gen, s_deadline, pub, mask, s_bar_res)) {
+            const int bres = ahead_barrier_pub(df, adflag, s_bar_gen, s_job_gen, s_deadline, pub, mask, s_bar_res);
+            if (bres == 0) {
                 if (tid == 0) {
                     vp->timed_out = 1u;
                     __threadfence_system();
                 }
                 return;
             }
-            if (blockIdx.x == 0 && tid == 0 && q_valid) vp->gpu_landed = vp->gpu_landed + 1ull;
-            if (!q_valid) break;
+            if (blockIdx.x == 0 && tid == 0 && q_valid && bres > 0) vp->gpu_landed = vp->gpu_landed + 1ull;
+            if (!q_valid || bres < 0) break;
         }
 
         if (blockIdx.x == 0 && tid == 0) {

@@ -463,10 +463,65 @@ static bool reuse_check_on() {
 // whose drafts are likelier to hold may take more than an even share of the 16 rows.  Every draft is still verified:
 // the same tokens, only the speed moves.  A request's own dspark_cum key keeps the fixed cut for it.  Off by default
 // (opt-in until measured on GPUs: a choice made from timings)
+// DS4_DRAFT_COOL=<0|N> (MAYA_DS4_DRAFT_COOL): after N consecutive rounds where DSpark tried and offered 0 drafts,
+// skip DSpark for 1 round (0: never skip). Unset: 0 when DS4_DRAFT_COST >= 1 (avoids skipping normal tokens right
+// after a single hard token that the cost policy chose not to verify), else 1 (legacy).
+int draft_cool_after(bool draft_cost_on) {
+    static const int env = [] {
+        const char* v = ds4_env("DS4_DRAFT_COOL");
+        return v != nullptr && *v != '\0' ? std::max(0, std::atoi(v)) : -1;
+    }();
+    return env >= 0 ? env : (draft_cost_on ? 0 : 1);
+}
+struct CoolState {
+    bool cool = false;
+    int streak = 0;
+    void reset() { cool = false; streak = 0; }
+    void update(bool tried, bool empty, int after) {
+        if (after <= 0) {
+            cool = false;
+            streak = 0;
+            return;
+        }
+        if (tried && empty) {
+            if (++streak >= after) {
+                cool = true;
+                streak = 0;
+            } else {
+                cool = false;
+            }
+        } else {
+            cool = false;
+            if (tried) streak = 0;
+        }
+    }
+};
+
 struct DraftCost {
+    int mode = 1;                                  // 1: legacy myopic ratio; 2: renewal-reward + coupled affine + PAVA
+    bool default_conf = false;                     // true when --dspark-conf was not passed explicitly on the CLI
     maya::spec::DraftPolicy alone;                 // a request alone (and the drafter's acceptance table for all)
     std::vector<maya::spec::DraftPolicy> shared;   // --parallel: steps of n requests at [n - 2], by their rows in all
-    explicit DraftCost(int max_t) : alone(max_t), shared(7, maya::spec::DraftPolicy(max_t)) {}
+    explicit DraftCost(int max_t, int mode_ = 1, bool default_conf_ = false)
+        : mode(mode_), default_conf(default_conf_), alone(max_t), shared(7, maya::spec::DraftPolicy(max_t)) {
+        if (mode >= 2) {
+            maya::spec::DraftPolicy::RenewalCfg cfg;
+            cfg.enabled = true;
+            cfg.platt_intercept = -0.062;   // DSpark global MLE prior (sigmoid(-0.062 + 1.224 * logit(c)))
+            cfg.platt_slope = 1.224;
+            alone.set_renewal(cfg);
+            for (auto& s : shared) s.set_renewal(cfg);
+        }
+    }
+    bool renewal() const { return mode >= 2; }
+    void on_prompt() {
+        alone.on_prompt();
+        for (auto& s : shared) s.on_prompt();
+    }
+    float conf_for(float req_conf, float req_cum, float dflt) const {
+        if (req_conf >= 0.0f) return req_conf;
+        return renewal() && req_cum < 0.0f && default_conf ? 0.0f : dflt;
+    }
     std::string text() const {   // (the log's line: the measured round times by rows, ms (rounds))
         std::string s = "alone " + alone.cost_text();
         for (size_t i = 0; i < shared.size(); ++i)
@@ -515,7 +570,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             offered = t - 1;
             accepted = acc;
             const double ms = now_ms() - t0 + lk->draft_ms;   // (as a round that drafted: the policy's costs stay alike)
-            if (dc != nullptr) dc->alone.observe_cost(t, ms);
+            if (dc != nullptr) dc->alone.observe_cost(t, ms, (double) (acc + 1));
             lk->policy.observe(true, t, acc, match, ms);
             ++lk->windows;
             ++lk->trusted;
@@ -575,7 +630,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             offered = keep;
             accepted = acc;
             if (dc != nullptr) {   // (the round's time by its rows, the lookup's windows too; DSpark's drafts' verdicts)
-                dc->alone.observe_cost(keep + 1, now_ms() - t0);
+                dc->alone.observe_cost(keep + 1, now_ms() - t0, (double) (acc + 1));
                 if (!from_lk) dc->alone.observe_drafts(conf.data(), keep, acc);
             }
             if (lk != nullptr) {
@@ -618,7 +673,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     if (!m.step(tok, true, err)) return false;
     out.push_back(m.sample(temperature, top_p, top_k, min_p, seed, counter++));
     if (lk != nullptr) lk->policy.observe(false, 1, 0, match, now_ms() - t0);
-    if (dc != nullptr && drafter) dc->alone.observe_cost(1, now_ms() - t0);   // (drafted, none verified)
+    if (dc != nullptr && drafter) dc->alone.observe_cost(1, now_ms() - t0, 1.0);   // (drafted, none verified)
     return true;
 }
 
@@ -2130,6 +2185,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         const double tr_parsed = now_ms();
         m.begin_request();   // (DISK_SKIP_AUTO: between requests only)
+        if (dc != nullptr) dc->on_prompt();
         if (round_log().f != nullptr) round_log().tag = "r" + std::to_string(++log_req);   // (DS4_ROUND_LOG)
         // a request's own seed: its draws from the start of its stream, so the same seed gives the same answer (the
         // counter ran on across requests: a seed was not reproducible); without one the stream runs on as before
@@ -2146,7 +2202,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const char* finish = "length";
         const long long limit = r.max_new > 0 ? r.max_new : m.max_context() - (long long) r.ids.size();
         long long d_off = 0, d_acc = 0;
-        bool cool = false;
+        CoolState cool;
         if (dump_prefix != nullptr) {
             if (dump_f != nullptr) std::fclose(dump_f);
             dump_f = std::fopen((std::string(dump_prefix) + "." + std::to_string(++n_req) + ".f32").c_str(), "wb");
@@ -2215,10 +2271,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 int off = 0, acc = 0;
                 // a round whose drafts were all below the confidence floor: the next one does without the drafter
                 // (a request's spec / dspark_conf keys over the engine's: the speed calibration measures both ways)
-                const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool;
+                const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool.cool;
                 m.set_logprobs(r.logprobs, close_think ? r.think_end : -1);
                 if (lk != nullptr) lk->trust_req = r.trust;
-                if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
+                const float eff_conf = dc != nullptr ? dc->conf_for(r.conf, r.cum, conf_min)
+                                                     : (r.conf >= 0 ? r.conf : conf_min);
+                if (!round(m, tok, room, try_spec, eff_conf, r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
                            off, acc, err, r.cum, r.lookup == 0 ? nullptr : lk, dc)) {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
@@ -2232,7 +2290,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 }
                 d_off += off;
                 d_acc += acc;
-                cool = try_spec && off == 0;
+                cool.update(try_spec, off == 0, draft_cool_after(dc != nullptr));
                 if (close_think && !got.empty()) got.back() = r.think_end;   // (room 1: one token, not fed yet)
                 std::reverse(got.begin(), got.end());
                 if (r.logprobs >= 0) got_lp = lp_take(m, got.size());
@@ -2332,7 +2390,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             long long produced = 0, limit = 0, d_off = 0, d_acc = 0;
             long long lk_off = 0, lk_acc = 0, lk_win = 0;   // (the prompt lookup's own rounds/drafts, #590's split)
             const char* finish = "length";
-            bool cool = false, in_think = false, done = false;
+            CoolState cool;
+            bool in_think = false, done = false;
             bool reading = false;   // its prompt is being read, a piece a turn
             bool ended = false;     // it ended while its prompt was read (its DONE written)
             bool inflight = false;  // its token is in a pipelined step in flight (MAYA_DS4_PIPE)
@@ -2610,7 +2669,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             bind(best);
             seq_used[(size_t) best] = ++use_clock;
-            if (acts.empty()) m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
+            if (acts.empty()) {
+                m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
+                if (dc != nullptr) dc->on_prompt();
+            }
             const long long rid = r.rid;
             if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P)) {
                 in.forget(rid);
@@ -2722,7 +2784,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 a.tok = m.pipe_sample(pg.slot, (int) i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
                                       a.counter++);
                 if (pg.closing[i]) a.tok = a.r.think_end;
-                a.cool = false;
+                a.cool.reset();
             }
         };
         const auto pipe_drain = [&] {
@@ -2850,10 +2912,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 penalties(a.r);
                 m.set_logprobs(a.r.logprobs, closing ? a.r.think_end : -1);
                 int off = 0, acc = 0;
-                const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
+                const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool.cool;
                 if (L != nullptr) L->trust_req = a.r.trust;
                 const long long lw0 = L ? L->windows : 0, lo0 = L ? L->offered : 0, la0 = L ? L->accepted : 0;
-                if (!round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
+                const float eff_conf = dc != nullptr ? dc->conf_for(a.r.conf, a.r.cum, conf_min)
+                                                     : (a.r.conf >= 0 ? a.r.conf : conf_min);
+                if (!round(m, a.tok, room, try_spec, eff_conf, a.r.temperature, a.r.top_p,
                            a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, a.r.cum, L, dc)) {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     fault_why = err;
@@ -2867,7 +2931,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         a.lk_off += L->offered - lo0;
                         a.lk_acc += L->accepted - la0;
                     }
-                    a.cool = try_spec && off == 0;
+                    a.cool.update(try_spec, off == 0, draft_cool_after(dc != nullptr));
                     if (closing && !a.got.empty()) a.got.back() = a.r.think_end;
                     std::reverse(a.got.begin(), a.got.end());
                     if (a.r.logprobs >= 0) a.got_lp = lp_take(m, a.got.size());
@@ -2903,7 +2967,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         room = (int) a.r.soft_room(std::min<long long>(room, a.r.think_budget - a.produced), a.produced);
                     room_all[(size_t) i] = room;
                     rooms[(size_t) i] = room = std::min(room, share);
-                    if (!((a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool && room > 1 && m.draft_block() > 0)) continue;
+                    if (!((a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool.cool && room > 1 && m.draft_block() > 0)) continue;
                     tried[(size_t) i] = 1;
                     dsv.push_back(a.seq);
                     dys.push_back(a.tok);
@@ -2974,7 +3038,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     const int room = rooms[(size_t) i];
                     std::vector<int>& d = drafts[(size_t) i];
                     const std::vector<float>& conf = confs[(size_t) i];
-                    const float cmin = a.r.conf >= 0 ? a.r.conf : conf_min;
+                    const float cmin = dc != nullptr ? dc->conf_for(a.r.conf, a.r.cum, conf_min)
+                                                     : (a.r.conf >= 0 ? a.r.conf : conf_min);
                     if (sp != nullptr && a.r.cum < 0) {
                         int n = 0;
                         while (n < (int) d.size() && n < room_all[(size_t) i] - 1 &&
@@ -3015,6 +3080,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         any = any || prow[j] > 1;
                     }
                 }
+                const int cool_n = draft_cool_after(dc != nullptr);
+                int tok_all = 0;
                 if (failed) cancel_all();
                 else if (!any) {
                     std::vector<int> sv, tv;
@@ -3032,8 +3099,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                    a.counter++);
                             if (closing[(size_t) i]) a.tok = a.r.think_end;
                             if (a.r.logprobs >= 0) a.tok_lp = lp_take(m, 1).back();
-                            a.cool = tried[(size_t) i] != 0;   // (its drafter tried and kept none: rests a round)
+                            a.cool.update(tried[(size_t) i] != 0, true, cool_n);   // (drafter tried, kept none)
                         }
+                        tok_all = nn;
                         stepped = true;
                     }
                 } else {
@@ -3065,7 +3133,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             a.counter += (unsigned long long) acc + 1;
                             a.d_off += (long long) d.size();
                             a.d_acc += acc;
-                            a.cool = tried[(size_t) i] && d.empty();
+                            tok_all += acc + 1;
+                            a.cool.update(tried[(size_t) i] != 0, d.empty(), cool_n);
                             a.got.assign(d.begin(), d.begin() + acc);
                             a.got.push_back(next);
                             if (closing[(size_t) i]) a.got.back() = a.r.think_end;
@@ -3077,7 +3146,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (sp != nullptr && stepped) {   // (DS4_DRAFT_COST: the step's time by its rows in all)
                     int rows_all = 0;
                     for (const std::vector<int>& d : drafts) rows_all += 1 + (int) d.size();
-                    sp->observe_cost(rows_all, now_ms() - t_step);
+                    sp->observe_cost(rows_all, now_ms() - t_step, (double) tok_all);
                 }
             }
         };
@@ -4192,6 +4261,7 @@ int main(int argc, char** argv) {
     int graphs_check = 0;   // (--graphs-check N: the same-state graphs check - decode N eager, restore, N replayed)
     bool spec = true;
     bool dspark_on_asked = false;   // (--dspark on given: a pack without drafter blocks is then told)
+    bool dspark_conf_set = false;   // (--dspark-conf given explicitly on the CLI)
     float temp = 0.0f;   // the CLI's sampling (0: greedy)
     unsigned long long cli_seed = 1;
     int part_port = 0;
@@ -4239,7 +4309,10 @@ int main(int argc, char** argv) {
             o.dspark = v != "none";   // none: not even loaded
             dspark_on_asked = v == "on";
             dspark_set = true;
-        } else if (a == "--dspark-conf") o.dspark_conf = (float) std::atof(val("--dspark-conf").c_str());
+        } else if (a == "--dspark-conf") {
+            o.dspark_conf = (float) std::atof(val("--dspark-conf").c_str());
+            dspark_conf_set = true;
+        }
         else if (a == "--suffix-draft") suffix_draft = std::max(0, std::atoi(val("--suffix-draft").c_str()));
         else if (a == "--tp") {
             o.tp = std::max(1, std::atoi(val("--tp").c_str()));
@@ -4456,12 +4529,16 @@ int main(int argc, char** argv) {
     std::unique_ptr<Lookup> lk;   // (prompt lookup beside DSpark, or alone: one policy over every request of this run)
     if (suffix_draft > 0)
         lk = std::make_unique<Lookup>(suffix_draft, m.verify_max(), (size_t) m.max_context() + 4096);
-    std::unique_ptr<DraftCost> dc;   // (DS4_DRAFT_COST: DSpark's window by this PC's measured cost, over the run)
-    if (const char* v = ds4_env("DS4_DRAFT_COST"); v != nullptr && std::atoi(v) != 0 && m.draft_block() > 0) {
-        dc = std::make_unique<DraftCost>(m.verify_max());
-        std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: DSpark's window by the measured cost of its rows (opt-in; the "
-                             "same tokens)\n");
-    } else if (ds4_env("DS4_DRAFT_COST") != nullptr && std::atoi(ds4_env("DS4_DRAFT_COST")) != 0)
+    std::unique_ptr<DraftCost> dc;   // (DS4_DRAFT_COST=1|2: DSpark's window by this PC's measured cost, over the run)
+    const char* dcv = ds4_env("DS4_DRAFT_COST");
+    const int dc_mode = dcv != nullptr && *dcv != '\0' ? std::atoi(dcv) : 0;
+    if (dc_mode != 0 && m.draft_block() > 0) {
+        dc = std::make_unique<DraftCost>(m.verify_max(), dc_mode >= 2 ? 2 : 1, !dspark_conf_set);
+        std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST=%d: DSpark's window by the measured cost of its rows%s "
+                             "(DS4_DRAFT_COOL=%d; opt-in; the same tokens)\n",
+                     dc->mode, dc->renewal() ? " (renewal-reward + coupled affine + PAVA)" : "",
+                     draft_cool_after(true));
+    } else if (dc_mode != 0)
         std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: no DSpark drafter loaded, nothing to size\n");
     if (ds4_env("DS4_RHELPER_SERVE") != nullptr) {   // MAYA_MIXED_HELPER: a lead engine's experts, then the end
         if (!m.rhelper_serve(err)) {
@@ -4614,6 +4691,7 @@ int main(int argc, char** argv) {
     std::FILE* df = dump.empty() ? nullptr : std::fopen(dpath.c_str(), "wb");
     std::vector<float> lg;
     m.begin_request();
+    if (dc != nullptr) dc->on_prompt();
     // DS4_PROFILE_PROMPT: the prompt alone in the capture (nsys --capture-range=cudaProfilerApi), the last pass
     const bool prof_prompt = std::getenv("DS4_PROFILE_PROMPT") != nullptr && rep == reps - 1;
     const maya::ds4::Stats sp = m.stats();
@@ -4762,7 +4840,7 @@ int main(int argc, char** argv) {
     std::vector<int> out;
     unsigned long long counter = 0;
     long long d_off = 0, d_acc = 0, rounds = 0;
-    bool cool = false;
+    CoolState cool;
     if (n > 0) {
         int tok = m.sample(temp, 1.0f, temp > 0 ? 64 : 1, 0.0f, cli_seed, counter++);
         std::vector<int> got;
@@ -4782,8 +4860,9 @@ int main(int argc, char** argv) {
             if (tok == 1 || (int) out.size() >= n) break;
             if (got.empty()) {
                 int off = 0, acc = 0;
-                const bool try_spec = spec && !cool;
-                if (!round(m, tok, n - (int) out.size(), try_spec, o.dspark_conf, temp, 1.0f, temp > 0 ? 64 : 1, 0.0f,
+                const bool try_spec = spec && !cool.cool;
+                const float eff_conf = dc != nullptr ? dc->conf_for(-1.0f, -1.0f, o.dspark_conf) : o.dspark_conf;
+                if (!round(m, tok, n - (int) out.size(), try_spec, eff_conf, temp, 1.0f, temp > 0 ? 64 : 1, 0.0f,
                            cli_seed, counter, got, off, acc, err, -1.0f, lk.get(), dc.get())) {
                     std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
                     return 1;
@@ -4791,7 +4870,7 @@ int main(int argc, char** argv) {
                 d_off += off;
                 d_acc += acc;
                 ++rounds;
-                cool = try_spec && off == 0;
+                cool.update(try_spec, off == 0, draft_cool_after(dc != nullptr));
                 std::reverse(got.begin(), got.end());
             }
             tok = got.back();

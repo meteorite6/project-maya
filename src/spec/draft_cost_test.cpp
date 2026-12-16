@@ -335,6 +335,109 @@ int main() {
                       picks, diffs);
         check(diffs == 0, what);
     }
+    {   // 9. renewal-reward mode (DS4_DRAFT_COST=2): outlier immunity, Dinkelbach vs myopic, PAVA, on_prompt
+        DraftPolicy::RenewalCfg cfg;
+        cfg.enabled = true;
+        // 9a. Cold T=2 warmup outliers must not poison T=2 above T=3 (reproduces r8_dc1_full L68)
+        DraftPolicy p(16);
+        p.set_renewal(cfg);
+        for (int i = 0; i < 40; ++i) {
+            p.observe_cost(1, 37.6, 1.0);
+            p.observe_cost(3, 61.4, 2.2);
+        }
+        p.observe_cost(2, 106.1, 1.5);
+        p.observe_cost(2, 106.1, 1.5);
+        check(p.cost_ms(2) < 60.0 && p.cost_ms(1) <= p.cost_ms(2) && p.cost_ms(2) <= p.cost_ms(3),
+              "renewal: two 106 ms T=2 outliers stay below T=3 and monotone");
+        // 9b. Rare T=16 lookup round must not hijack the T=1..6 slope
+        const double c6_before = p.cost_ms(6);
+        p.observe_cost(16, 400.0, 16.0);
+        check(std::fabs(p.cost_ms(6) - c6_before) < 0.08 * c6_before,
+              "renewal: a single T=16 lookup outlier moves T=6 by under 8%");
+        // 9c. Scale invariance & single-size initialization
+        DraftPolicy s1(16);
+        s1.set_renewal(cfg);
+        s1.observe_cost(3, 68.0, 2.0);
+        check(std::fabs(s1.cost_ms(1) - 40.0) < 1e-6 && std::fabs(s1.cost_ms(2) - 54.0) < 1e-6,
+              "renewal: single-size observation recovers exact scale-invariant kShape");
+        // 9d. Adapts to a genuinely flat curve (and stays monotone)
+        DraftPolicy fl(16);
+        fl.set_renewal(cfg);
+        for (int i = 0; i < 40; ++i)
+            for (int r = 1; r <= 6; ++r) fl.observe_cost(r, 50.0 + 0.5 * (r - 1), 1.0 + 0.3 * (r - 1));
+        check(fl.cost_ms(6) < 70.0 && fl.cost_ms(6) >= fl.cost_ms(1),
+              "renewal: adapts down to a genuinely flat cost curve");
+        // 9e. Dinkelbach objective: under-drafted by myopic on easy rounds, over-drafted on hard rounds
+        DraftPolicy dn(16);
+        DraftPolicy::RenewalCfg dcfg = cfg;
+        dcfg.slope_kappa = 0.0;
+        dcfg.resid_prior = 0.5;
+        dn.set_renewal(dcfg);
+        // C(r) = 55 + 10*(r-1), long-run lambda = 0.030 tok/ms -> threshold q >= 0.30
+        for (int i = 0; i < 60; ++i) {
+            for (int r = 1; r <= 6; ++r) {
+                const double c = 55.0 + 10.0 * (r - 1);
+                dn.observe_cost(r, c, 0.030 * c);
+            }
+        }
+        check(std::fabs(dn.lambda() - 0.030) < 1e-4, "renewal: ratio-of-EMAs lambda tracks 0.030 tok/ms");
+        // Easy round: k=4 has 4.52/95=0.0476, k=5 adds q4=0.38 -> 4.90/105=0.0467 (myopic picks 5 rows, Dinkelbach picks 6)
+        const double q_easy[5] = {0.95, 0.90, 0.86, 0.81, 0.38};
+        check(dn.window(q_easy, 5, 16) == 6, "renewal: Dinkelbach accepts 0.38 > 0.30 marginal draft on easy round");
+        // Hard round: k=0 has 1/55=0.0182, k=1 adds q0=0.20 -> 1.20/65=0.0185 (myopic picks 2 rows, Dinkelbach picks 1)
+        const double q_hard[5] = {0.20, 0.04, 0.01, 0.002, 0.0004};
+        check(dn.window(q_hard, 5, 16) == 1, "renewal: Dinkelbach rejects 0.20 < 0.30 marginal draft on hard round");
+        // 9f. Hierarchical empirical-Bayes + PAVA isotonic pooling
+        DraftPolicy cal(16);
+        cal.set_renewal(cfg);
+        // Before any observation, returns exact conf
+        check(std::fabs(cal.accept_rate(0, 0.73) - 0.73) < 1e-12, "renewal: uncalibrated accept_rate equals conf");
+        // Feed inverted counts at pos 0: bin 3 (0.35) high (0.8), bin 5 (0.55) low (0.3) -> PAVA must make unseen pos 4 monotone
+        const float f35[1] = {0.35f}, f55[1] = {0.55f}, f95[1] = {0.95f};
+        for (int i = 0; i < 80; ++i) {
+            cal.observe_drafts(f35, 1, (i % 5 != 0) ? 1 : 0);
+            cal.observe_drafts(f55, 1, (i % 10 < 3) ? 1 : 0);
+            cal.observe_drafts(f95, 1, 1);
+        }
+        bool mono = true;
+        double prev = -1.0;
+        for (int k = 0; k <= 100; ++k) {
+            const double v = cal.accept_rate(4, 0.01 * k);
+            if (v + 1e-12 < prev) mono = false;
+            prev = v;
+        }
+        check(mono, "renewal: pooled PAVA accept_rate is strictly monotone for unseen position");
+        check(cal.accept_rate(4, 0.95) > 0.98, "renewal: unseen pos 4 inherits pooled high acceptance in bin 9");
+        // 9g. on_prompt() lets cost scale adapt quickly from 40 ms to 75 ms across prompt switch
+        DraftPolicy pr(16);
+        pr.set_renewal(cfg);
+        for (int i = 0; i < 200; ++i) pr.observe_cost(1, 40.0, 1.0);
+        pr.on_prompt();
+        for (int i = 0; i < 6; ++i) pr.observe_cost(1, 75.0, 1.0);
+        check(pr.cost_ms(1) > 60.0, "renewal: on_prompt() adapts cost scale rapidly after domain switch");
+        // 9h. Default-mode instance with enabled=false stays bit-for-bit identical to untouched DraftPolicy
+        DraftPolicy a0(16), a1(16);
+        a1.set_renewal(DraftPolicy::RenewalCfg{});
+        a0.on_prompt();
+        a1.on_prompt();
+        for (int i = 0; i < 20; ++i) {
+            a0.observe_cost(1 + (i % 4), 40.0 + 12.0 * (i % 4));
+            a1.observe_cost(1 + (i % 4), 40.0 + 12.0 * (i % 4), 2.0);
+        }
+        bool same = a0.window(q90, 5, 16) == a1.window(q90, 5, 16) && a1.lambda() == 0.0;
+        for (int r = 1; r <= 6; ++r) same = same && a0.cost_ms(r) == a1.cost_ms(r);
+        check(same, "renewal: enabled=false is bit-for-bit identical to default DraftPolicy");
+        // 9i. Platt prior fixes S-curve sharpness before/during online calibration while staying monotone
+        DraftPolicy pl(16);
+        DraftPolicy::RenewalCfg pcfg = cfg;
+        pcfg.platt_intercept = -0.062;
+        pcfg.platt_slope = 1.224;
+        pl.set_renewal(pcfg);
+        check(pl.accept_rate(0, 0.45) < 0.44 && pl.accept_rate(0, 0.90) > 0.92 &&
+                  pl.accept_rate(0, 0.0) == 0.0 && pl.accept_rate(0, 1.0) == 1.0,
+              "renewal: Platt prior corrects S-curve bias at mid/high confidence");
+        check(pr.cost_text().find("[aff=") != std::string::npos, "renewal: cost_text includes affine/lambda summary");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }
