@@ -381,6 +381,164 @@ static void test_sweep(const std::vector<uint32_t>& prof) {
                 "budget in %d\n", runs, fit2_fell);
 }
 
+// DS4_PLACE_JOINT=1: Dirichlet prior, analytical c_eff, unified trunk+MTP max-heap, floor & var_tail guard
+static void test_joint() {
+    // 1. Dirichlet gate.weight L2 prior: unseen tie-breaking, real counts dominate, invalid/null fallback -> uniform
+    const uint32_t z4[4] = {0, 0, 0, 0};
+    const float g4[4] = {1.0f, 4.0f, 2.0f, 3.0f};
+    const std::vector<double> d0 = place::dirichlet_shares(z4, 4, g4, 4, 10.0);
+    expect(d0.size() == 4 && std::fabs(d0[0] - 0.1) < 1e-12 && std::fabs(d0[1] - 0.4) < 1e-12 &&
+               std::fabs(d0[2] - 0.2) < 1e-12 && std::fabs(d0[3] - 0.3) < 1e-12,
+           "joint: unseen layer Dirichlet prior equals normalized gate_l2");
+    const uint32_t p3[3] = {100, 0, 0};
+    const float g3[3] = {1.0f, 1.0f, 5.0f};
+    const std::vector<double> d1 = place::dirichlet_shares(p3, 3, g3, 3, 10.0);
+    expect(d1[0] > d1[2] && d1[2] > d1[1] && std::fabs(d1[0] + d1[1] + d1[2] - 1.0) < 1e-12,
+           "joint: real counts dominate and gate_l2 breaks zero-count ties");
+    const float gbad[4] = {-1.0f, 0.0f, std::nanf(""), -2.0f};
+    const std::vector<double> du0 = place::dirichlet_shares(z4, 4, nullptr, 0, 10.0);
+    const std::vector<double> du1 = place::dirichlet_shares(z4, 4, gbad, 4, 10.0);
+    bool unif_ok = du0.size() == 4 && du1.size() == 4;
+    for (int e = 0; e < 4; ++e) unif_ok = unif_ok && std::fabs(du0[(size_t) e] - 0.25) < 1e-12 && du0 == du1;
+    expect(unif_ok, "joint: null or non-positive/NaN gate_l2 falls back cleanly to uniform");
+
+    // 2. Analytical c_eff: IQ2_* beats IQ1_S per byte (reversing naive share/byte), MTP stream cuts c_eff
+    const double u_iq1 = 6912000.0, u_iq2 = 10229760.0, u_mtp = 9123840.0;
+    const double ce_iq1 = place::trunk_ceff_ms(u_iq1, true);
+    const double ce_iq2 = place::trunk_ceff_ms(u_iq2, false);
+    expect(ce_iq2 / u_iq2 > ce_iq1 / u_iq1, "joint: IQ2_XS c_eff/byte exceeds IQ1_S c_eff/byte");
+    expect(std::fabs(place::mtp_ceff_ms(false, 1.0) - 0.21) < 1e-12 &&
+               std::fabs(place::mtp_ceff_ms(true, 1.0) - 0.109) < 1e-12 &&
+               std::fabs(place::mtp_ceff_ms(false, 1.5) - 0.315) < 1e-12,
+           "joint: mtp_ceff_ms matches CPU-only / streamed / mtp_w formula");
+    std::vector<uint32_t> zipf(64, 0u);
+    for (int e = 0; e < 64; ++e) zipf[(size_t) e] = (uint32_t) std::max(1, (int) (10000.0 / (e + 6)));
+    const std::vector<double> zs = place::dirichlet_shares(zipf.data(), 64, nullptr, 0, 10.0);
+    std::vector<place::JLayer> shift_q = {
+        {0, 64, 6, -1, false, u_iq1, 0.0, ce_iq1, zs},
+        {1, 64, 6, -1, false, u_iq2, 0.0, ce_iq2, zs},
+    };
+    std::vector<int> ss;
+    place::JointCfg jcfg;
+    jcfg.trunk_floor = 4;
+    expect(place::joint_queue(shift_q, 260e6, jcfg, ss) && ss[1] > ss[0],
+           "joint: identical profiles shift slots from IQ1_S toward IQ2_XS");
+
+    // 3. Joint trunk + MTP: MTP2 uplift when concentrated, explicit cap respected, MTP stream lowers MTP slots
+    std::vector<uint32_t> tprof(384, 100u), m0(128, 0u), m1(128, 0u), m2(128, 0u);
+    for (int e = 0; e < 384; ++e) tprof[(size_t) e] = (uint32_t) (4000.0 / (e + 4));
+    for (int e = 0; e < 116; ++e) m0[(size_t) e] = (uint32_t) (6000.0 / (e + 4));
+    for (int e = 0; e < 92; ++e) m1[(size_t) e] = (uint32_t) (8000.0 / (e + 4));
+    for (int e = 0; e < 62; ++e) m2[(size_t) e] = (uint32_t) (12000.0 / (e + 6));   // concentrated top ~24
+    const std::vector<double> ts = place::dirichlet_shares(tprof.data(), 384);
+    std::vector<place::JLayer> jq;
+    for (int il = 0; il < 40; ++il) {
+        const bool iq1 = il % 2 == 0;
+        const double u = iq1 ? u_iq1 : u_iq2;
+        jq.push_back({il, 384, 6, -1, false, u, 0.0, place::trunk_ceff_ms(u, iq1), ts});
+    }
+    jq.push_back({40, 128, 3, -1, true, u_mtp, 0.0, place::mtp_ceff_ms(false), place::dirichlet_shares(m0.data(), 128)});
+    jq.push_back({41, 128, 3, -1, true, u_mtp, 0.0, place::mtp_ceff_ms(false), place::dirichlet_shares(m1.data(), 128)});
+    jq.push_back({42, 128, 3, -1, true, u_mtp, 0.0, place::mtp_ceff_ms(false), place::dirichlet_shares(m2.data(), 128)});
+    std::vector<int> sj_cpu, sj_cap, sj_str;
+    jcfg.trunk_floor = 4;
+    jcfg.need_with_ring = 3.2e9;
+    expect(place::joint_queue(jq, 5.2e9, jcfg, sj_cpu), "joint: 43-layer CPU-only allocation succeeds");
+    expect(sj_cpu[42] > 16, "joint: concentrated MTP2 gets uplifted above legacy 16 slots");
+    expect(place::joint_tail_bytes(jq, sj_cpu) >= jcfg.need_with_ring, "joint: 43-layer var_tail >= need_with_ring");
+    int tmin = 1 << 30;
+    for (int il = 0; il < 40; ++il) tmin = std::min(tmin, sj_cpu[(size_t) il]);
+    expect(tmin >= 4, "joint: every trunk layer respects >= 4 slot floor");
+    std::vector<place::JLayer> jq_cap = jq;
+    jq_cap[42].cap = 16;
+    expect(place::joint_queue(jq_cap, 5.2e9, jcfg, sj_cap) && sj_cap[42] <= 16,
+           "joint: explicit per-MTP cap (DS4_DRAFT_VRAM) is honored");
+    std::vector<place::JLayer> jq_str = jq;
+    for (int il = 40; il < 43; ++il) jq_str[(size_t) il].c_eff = place::mtp_ceff_ms(true);
+    expect(place::joint_queue(jq_str, 5.2e9, jcfg, sj_str) &&
+               (sj_str[40] + sj_str[41] + sj_str[42] < sj_cpu[40] + sj_cpu[41] + sj_cpu[42]),
+           "joint: streaming MTP shifts VRAM slots from MTP back to trunk");
+
+    // 4. Infeasible trunk floor returns false and leaves slots untouched
+    std::vector<int> keep = {7, 8, 9};
+    expect(!place::joint_queue(jq, 100e6, jcfg, keep) && keep == std::vector<int>({7, 8, 9}),
+           "joint: infeasible trunk floor returns false without modifying slots");
+
+    // 5. Tight var_tail guard + deferred MTP recovery + randomized stress (200 trials)
+    const double u10 = 10.0 * 1024.0, u9 = 9.0 * 1024.0;
+    const std::vector<double> cold(16, 1.0 / 16.0);
+    std::vector<double> hot(16, 0.0);
+    hot[0] = 0.5;
+    hot[1] = 0.5;
+    std::vector<place::JLayer> tq;
+    for (int i = 0; i < 4; ++i) tq.push_back({i, 16, 6, -1, false, u10, u10, 0.01, cold});
+    tq.push_back({4, 16, 3, -1, true, u9, 0.0, 100.0, hot});
+    place::JointCfg tc;
+    tc.trunk_floor = 1;
+    tc.need_with_ring = 40.0 * 1024.0;
+    std::vector<int> st0, st1;
+    expect(place::joint_queue(tq, 80.0 * 1024.0, tc, st0) && st0[4] == 0 &&
+               place::joint_tail_bytes(tq, st0) >= tc.need_with_ring,
+           "joint: var_tail blocks hot MTP when exact budget is needed for trunk tail");
+    expect(place::joint_queue(tq, 89.0 * 1024.0, tc, st1) && st1[4] == 1 &&
+               place::joint_tail_bytes(tq, st1) >= tc.need_with_ring,
+           "joint: deferred hot MTP is recovered once trunk_lend satisfies need_with_ring");
+
+    std::mt19937_64 rng(0x10a10a10ULL);
+    int rand_bad = 0;
+    for (int trial = 0; trial < 200; ++trial) {
+        const int nt = 2 + (int) (rng() % 8), nm = 1 + (int) (rng() % 3);
+        const int fl = 1 + (int) (rng() % 4);
+        std::vector<place::JLayer> rq;
+        double floor_b = 0.0;
+        for (int i = 0; i < nt + nm; ++i) {
+            const bool mtp = i >= nt;
+            const int ne = 8 + (int) (rng() % 24);
+            const double u = 256.0 * (double) (16 + (rng() % 25));
+            std::vector<double> sh((size_t) ne);
+            double sm = 0.0;
+            for (int e = 0; e < ne; ++e) {
+                sh[(size_t) e] = (double) (1 + (rng() % (mtp ? 500 : 100)));
+                sm += sh[(size_t) e];
+            }
+            for (double& v : sh) v /= sm;
+            const int cap = mtp && (rng() % 3 == 0) ? (int) (1 + (rng() % (unsigned) ne)) : -1;
+            const double ce = mtp ? (double) (1 + (rng() % 50)) : (double) (1 + (rng() % 10));
+            rq.push_back({i, ne, mtp ? 3 : 6, cap, mtp, u, 0.0, ce, sh});
+            if (!mtp) floor_b += (double) std::min(ne, fl) * u;
+        }
+        const double extra = (double) (rng() % 40) * 256.0 * 24.0;
+        const double bud = floor_b + extra;
+        // Max trunk-only achievable tail for this budget
+        std::vector<place::JLayer> to;
+        for (const auto& x : rq)
+            if (!x.mtp) to.push_back(x);
+        place::JointCfg rc0;
+        rc0.trunk_floor = fl;
+        std::vector<int> sto;
+        if (!place::joint_queue(to, bud, rc0, sto)) continue;
+        const double max_tail = place::joint_tail_bytes(to, sto);
+        place::JointCfg rc = rc0;
+        rc.need_with_ring = max_tail * (double) (rng() % 101) / 100.0;
+        std::vector<int> sr;
+        if (!place::joint_queue(rq, bud, rc, sr)) {
+            ++rand_bad;
+            continue;
+        }
+        double used = 0.0;
+        for (size_t i = 0; i < rq.size(); ++i) {
+            used += (double) sr[i] * rq[i].unit;
+            const int lim = rq[i].cap >= 0 ? std::min(rq[i].n_exp, rq[i].cap) : rq[i].n_exp;
+            if (sr[i] < 0 || sr[i] > lim) ++rand_bad;
+            if (!rq[i].mtp && sr[i] < std::min(lim, fl)) ++rand_bad;
+        }
+        if (used > bud + 1e-6) ++rand_bad;
+        if (place::joint_tail_bytes(rq, sr) + 1e-6 < rc.need_with_ring) ++rand_bad;
+    }
+    expect(rand_bad == 0, "joint: 200 randomized stress trials keep budget, cap, floor & var_tail (" +
+                              std::to_string(rand_bad) + " bad)");
+}
+
 // small layers: recent sets as large as the layer, the cache off, ineligible layers, one expert
 // DS4_SPLIT: the groups' counts as ever, and n@g - the trunk's last layers back on a group that ran earlier ones
 static void test_split() {
@@ -459,6 +617,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     test_edges();
+    test_joint();
     test_split();
     test_engine_parity();
     test_box(prof, table);

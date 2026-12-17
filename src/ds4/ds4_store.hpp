@@ -60,6 +60,7 @@ class ExpertStore {
 public:
     static constexpr uint64_t kAlign = os::kDirectAlign;
     static constexpr uint64_t kMatAlign = 128;   // 64B CPU/PCIe + 128B GPU L2 cache-line alignment inside each region
+    static constexpr size_t kMaxVictimScan = 64; // max nodes scanned per list in victim() once an eligible slot is seen
     static_assert((kMatAlign & (kMatAlign - 1)) == 0 && kMatAlign <= kAlign && (kAlign % kMatAlign) == 0,
                   "kMatAlign must be a power of two dividing kAlign");
     /// a layer's experts in the files: expert e's matrix r (0 gate, 1 up, 2 down) is bytes[r] at off[r] + e stride[r]
@@ -611,10 +612,8 @@ public:
                     } else if (sp.state == kReady) {
                         counts_.hits.fetch_add(1, std::memory_order_relaxed);
                     }
-                    promote_prob(s);
                     ++sp.pin;
-                    unlink(s);
-                    link_back(s);
+                    move_to_main_back(s);
                     h.slot[(size_t) i] = s;
                     h.st[(size_t) i] = sp.state == kReady ? kHit : kMiss;
                     continue;
@@ -630,11 +629,7 @@ public:
                     continue;
                 }
                 if (in_ghost) ghost_[(size_t) layer][(size_t) e] = 0u;
-                fill(s, layer, e, false, 1, false, &batch);
-                if (admit_prob) {
-                    slots_[(size_t) s].prob = true;
-                    ++classes_[(size_t) ci].n_prob;
-                }
+                fill(s, layer, e, false, 1, false, &batch, admit_prob);
                 h.slot[(size_t) i] = s;
                 h.st[(size_t) i] = kMiss;
             }
@@ -961,6 +956,8 @@ public:
             sp.e = e;
             sp.pin = 1;
             sp.guess = false;
+            sp.prob = false;
+            sp.warm = false;
             sp.state = kLoading;
             sp.bad.store(false, std::memory_order_relaxed);
             sp.left.store(1, std::memory_order_relaxed);
@@ -1005,9 +1002,7 @@ public:
                 if (sp.warm) sp.warm = false;
                 counts_.hits.fetch_add(1, std::memory_order_relaxed);
             }
-            promote_prob(s);
-            unlink(s);
-            link_back(s);
+            move_to_main_back(s);
         }
         ++sp.pin;
         return s;
@@ -1030,9 +1025,7 @@ public:
             if (sp.warm) sp.warm = false;
             counts_.hits.fetch_add(1, std::memory_order_relaxed);
         }
-        promote_prob(s);
-        unlink(s);
-        link_back(s);
+        move_to_main_back(s);
     }
     /// Add finite positive `delta` to (layer, e)'s LFU heat without incrementing `asks_` (no layer decay) or pinning.
     void note_heat(int layer, int e, float delta) {
@@ -1115,7 +1108,12 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             for (const SClass& sc : classes_) {
-                for (int s = sc.head; s >= 0;) {   // (the reads that landed: a failed one's slot back)
+                for (int s = sc.main_head; s >= 0;) {   // (the reads that landed: a failed one's slot back)
+                    const int nx = slots_[(size_t) s].next;
+                    settle(s);
+                    s = nx;
+                }
+                for (int s = sc.prob_head; s >= 0;) {
                     const int nx = slots_[(size_t) s].next;
                     settle(s);
                     s = nx;
@@ -1175,7 +1173,8 @@ private:
         bool has_pin_prio = false;
         std::vector<Chunk> chunks;
         std::vector<int> free;
-        int head = -1, tail = -1;
+        int main_head = -1, main_tail = -1;
+        int prob_head = -1, prob_tail = -1;
     };
     struct Slot {
         uint8_t* base = nullptr;            // (page-aligned; null: its chunk is not allocated)
@@ -1191,6 +1190,11 @@ private:
         std::atomic<bool> bad{false};       // a read failed
     };
     static_assert(sizeof(Slot) <= 64, "Slot should fit in one 64-byte cache line");
+
+public:
+    static constexpr size_t slot_struct_bytes() { return sizeof(Slot); }
+
+private:
     struct Job {
         int slot = -1, layer = -1, e = -1, r = 0, file = -1;
         uint64_t off = 0, len = 0;
@@ -1230,28 +1234,34 @@ private:
     void link_back(int s) {
         Slot& sp = slots_[(size_t) s];
         SClass& sc = classes_[(size_t) sp.cls];
-        sp.prev = sc.tail;
+        int& hd = sp.prob ? sc.prob_head : sc.main_head;
+        int& tl = sp.prob ? sc.prob_tail : sc.main_tail;
+        sp.prev = tl;
         sp.next = -1;
-        if (sc.tail >= 0) slots_[(size_t) sc.tail].next = s;
-        else sc.head = s;
-        sc.tail = s;
+        if (tl >= 0) slots_[(size_t) tl].next = s;
+        else hd = s;
+        tl = s;
     }
     void link_front(int s) {
         Slot& sp = slots_[(size_t) s];
         SClass& sc = classes_[(size_t) sp.cls];
-        sp.next = sc.head;
+        int& hd = sp.prob ? sc.prob_head : sc.main_head;
+        int& tl = sp.prob ? sc.prob_tail : sc.main_tail;
+        sp.next = hd;
         sp.prev = -1;
-        if (sc.head >= 0) slots_[(size_t) sc.head].prev = s;
-        else sc.tail = s;
-        sc.head = s;
+        if (hd >= 0) slots_[(size_t) hd].prev = s;
+        else tl = s;
+        hd = s;
     }
     void unlink(int s) {
         Slot& sp = slots_[(size_t) s];
         SClass& sc = classes_[(size_t) sp.cls];
+        int& hd = sp.prob ? sc.prob_head : sc.main_head;
+        int& tl = sp.prob ? sc.prob_tail : sc.main_tail;
         if (sp.prev >= 0) slots_[(size_t) sp.prev].next = sp.next;
-        else if (sc.head == s) sc.head = sp.next;
+        else if (hd == s) hd = sp.next;
         if (sp.next >= 0) slots_[(size_t) sp.next].prev = sp.prev;
-        else if (sc.tail == s) sc.tail = sp.prev;
+        else if (tl == s) tl = sp.prev;
         sp.prev = sp.next = -1;
     }
     void ask(int layer, int e) {   // (lfu's heat)
@@ -1259,12 +1269,18 @@ private:
         if (cfg_.policy == kLfu && cfg_.decay_every > 0 && ++asks_[(size_t) layer] % (uint64_t) cfg_.decay_every == 0)
             for (float& x : heat_[(size_t) layer]) x *= cfg_.decay;
     }
-    void promote_prob(int s) {
+    // Caller must unlink `s` before clearing `sp.prob` so list membership (main vs prob) stays synchronized.
+    void promote_prob_unlinked(int s) {
         Slot& sp = slots_[(size_t) s];
         if (sp.prob) {
             sp.prob = false;
             --classes_[(size_t) sp.cls].n_prob;
         }
+    }
+    void move_to_main_back(int s) {
+        unlink(s);
+        promote_prob_unlinked(s);
+        link_back(s);
     }
     bool is_ghost(int layer, int e) const {
         const uint32_t g = ghost_[(size_t) layer][(size_t) e];
@@ -1299,7 +1315,7 @@ private:
             --classes_[(size_t) sp.cls].n_guess;
             sp.guess = false;
         }
-        promote_prob(s);
+        promote_prob_unlinked(s);
         sp.warm = false;
         sp.state = kFree;
         classes_[(size_t) sp.cls].free.push_back(s);
@@ -1335,14 +1351,18 @@ private:
     }
     // slot s takes (layer, e): its three reads appended to `batch` (or queued directly when null) (mu_ held).
     // front: first in the policy's order (preload / safe guesses)
-    void fill(int s, int layer, int e, bool guess, int pin, bool front, std::vector<Job>* batch = nullptr) {
+    void fill(int s, int layer, int e, bool guess, int pin, bool front, std::vector<Job>* batch = nullptr,
+              bool prob = false) {
         Slot& sp = slots_[(size_t) s];
         SClass& sc = classes_[(size_t) sp.cls];
         sp.layer = layer;
         sp.e = e;
         sp.pin = pin;
         sp.guess = guess;
+        sp.prob = prob;
+        sp.warm = false;
         if (guess) ++sc.n_guess;
+        if (prob) ++sc.n_prob;
         sp.state = kLoading;
         sp.bad.store(false, std::memory_order_relaxed);
         sp.left.store(3, std::memory_order_release);
@@ -1421,38 +1441,61 @@ private:
     static bool is_live_guess(const Slot& sp, int for_layer) {
         return for_layer >= 0 && sp.guess && (sp.layer == for_layer || (for_layer > 0 && sp.layer == for_layer - 1));
     }
-    // the slot to give up in class k: when S3-FIFO probation is at/above cap, the oldest unpinned probation slot (FIFO);
-    // otherwise the oldest unpinned read one (lru), or of those the lowest heat (lfu).
-    // -1: none - or a landed read failed on the way and freed its slot (mu_ held)
+    // the slot to give up in class k: when S3-FIFO probation is at/above cap, pop the oldest unpinned probation slot
+    // from prob_head in O(1); otherwise scan main_head (capped at kMaxVictimScan once an eligible slot is seen, so
+    // eviction never fails spuriously when the head is pinned).  -1: none - or a failed read freed a slot (mu_ held).
     int victim(int k, int for_layer = -1, bool for_prob = false) {
         SClass& sc = classes_[(size_t) k];
         const size_t pcap = sc.prob_cap > 0 && sc.nalloc > 1 ? std::min(sc.prob_cap, sc.nalloc - 1) : 0;
         const bool prefer_prob = pcap > 0 && (for_prob ? sc.n_prob >= pcap : sc.n_prob > pcap);
-        int best = -1;
-        float bh = 0.0f;
-        for (int s = sc.head; s >= 0;) {
-            Slot& sp = slots_[(size_t) s];
-            const int nx = sp.next;
-            if (sp.state == kLoading) {
-                settle(s);
-                if (!sc.free.empty()) return -1;
+        if (prefer_prob) {
+            for (int s = sc.prob_head; s >= 0;) {
+                Slot& sp = slots_[(size_t) s];
+                const int nx = sp.next;
+                if (sp.state == kLoading) {
+                    settle(s);
+                    if (!sc.free.empty()) return -1;
+                }
+                if (sp.state == kReady && sp.pin == 0 && !is_live_guess(sp, for_layer)) return s;
+                s = nx;
             }
-            if (sp.state == kReady && sp.pin == 0 && !is_live_guess(sp, for_layer)) {
-                if (prefer_prob && sp.prob) return s;
-                if (cfg_.policy == kLru) {
-                    if (best < 0) best = s;
-                    if (!prefer_prob) return s;
-                } else {
+        }
+        const bool zero_min = cfg_.decay >= 0.0f;
+        auto scan_list = [&](int head, int& best, float& bh) -> bool {
+            size_t seen = 0;
+            for (int s = head; s >= 0;) {
+                Slot& sp = slots_[(size_t) s];
+                const int nx = sp.next;
+                if (sp.state == kLoading) {
+                    settle(s);
+                    if (!sc.free.empty()) return true;   // failed read freed a slot
+                }
+                if (sp.state == kReady && sp.pin == 0 && !is_live_guess(sp, for_layer)) {
+                    if (cfg_.policy == kLru) {
+                        if (best < 0) best = s;
+                        return false;
+                    }
                     const float h = heat_[(size_t) sp.layer][(size_t) sp.e];
                     if (best < 0 || h < bh) {
                         best = s;
                         bh = h;
-                        if (!prefer_prob && h == 0.0f && cfg_.decay >= 0.0f)
-                            return s;   // (heat_ is non-negative: 0 is the global minimum)
+                        if (h == 0.0f && zero_min) return false;   // (heat_ is non-negative: 0 is the global minimum)
                     }
                 }
+                if (++seen >= kMaxVictimScan && best >= 0) return false;
+                s = nx;
             }
-            s = nx;
+            return false;
+        };
+        int best = -1;
+        float bh = 0.0f;
+        if (scan_list(sc.main_head, best, bh)) return -1;
+        // When admitting to probation below cap, keep growing prob instead of immediately evicting an unripe prob slot
+        // (fall back to prob only if all main slots are pinned/ineligible).  When admitting to main below/at cap, also
+        // allow a colder LFU probation slot to be evicted before a hotter main slot.
+        if (!prefer_prob && sc.prob_head >= 0 &&
+            (best < 0 || (!for_prob && cfg_.policy == kLfu && !(bh == 0.0f && zero_min)))) {
+            if (scan_list(sc.prob_head, best, bh)) return -1;
         }
         return best;
     }
@@ -1461,17 +1504,26 @@ private:
     int victim_cold(int k, int for_layer) {
         SClass& sc = classes_[(size_t) k];
         const bool zero_min = cfg_.decay >= 0.0f;
-        for (int s = sc.head; s >= 0;) {
-            Slot& sp = slots_[(size_t) s];
-            const int nx = sp.next;
-            if (sp.state == kLoading) {
-                settle(s);
-                if (!sc.free.empty()) return -1;
+        auto scan_cold = [&](int head) -> int {
+            for (int s = head; s >= 0;) {
+                Slot& sp = slots_[(size_t) s];
+                const int nx = sp.next;
+                if (sp.state == kLoading) {
+                    settle(s);
+                    if (!sc.free.empty()) return -2;   // freed a slot
+                }
+                if (sp.state == kReady && sp.pin == 0 && !is_live_guess(sp, for_layer) &&
+                    (sp.guess || (zero_min && heat_[(size_t) sp.layer][(size_t) sp.e] == 0.0f)))
+                    return s;
+                s = nx;
             }
-            if (sp.state == kReady && sp.pin == 0 && !is_live_guess(sp, for_layer) &&
-                (sp.guess || (zero_min && heat_[(size_t) sp.layer][(size_t) sp.e] == 0.0f)))
-                return s;
-            s = nx;
+            return -1;
+        };
+        const int mv = scan_cold(sc.main_head);
+        if (mv != -1) return mv == -2 ? -1 : mv;
+        if (zero_min && sc.prob_head >= 0) {
+            const int pv = scan_cold(sc.prob_head);
+            if (pv != -1) return pv == -2 ? -1 : pv;
         }
         return -1;
     }

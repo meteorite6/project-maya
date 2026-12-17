@@ -354,12 +354,17 @@ int main() {
         p.observe_cost(16, 400.0, 16.0);
         check(std::fabs(p.cost_ms(6) - c6_before) < 0.08 * c6_before,
               "renewal: a single T=16 lookup outlier moves T=6 by under 8%");
-        // 9c. Scale invariance & single-size initialization
+        // 9c. Scale invariance, single-size initialization & concave coupon-collector basis (gamma=0.85, prior=0.22)
         DraftPolicy s1(16);
         s1.set_renewal(cfg);
-        s1.observe_cost(3, 68.0, 2.0);
-        check(std::fabs(s1.cost_ms(1) - 40.0) < 1e-6 && std::fabs(s1.cost_ms(2) - 54.0) < 1e-6,
-              "renewal: single-size observation recovers exact scale-invariant kShape");
+        const double x3 = std::pow(2.0, 0.85);
+        s1.observe_cost(3, 40.0 * (1.0 + 0.22 * x3), 2.0);
+        check(std::fabs(s1.cost_ms(1) - 40.0) < 1e-6 && std::fabs(s1.cost_ms(2) - 40.0 * 1.22) < 1e-6,
+              "renewal: single-size observation recovers exact scale-invariant concave basis");
+        bool concave = true;
+        for (int t = 2; t <= 5; ++t)
+            concave = concave && (s1.cost_ms(t + 1) - s1.cost_ms(t) < s1.cost_ms(t) - s1.cost_ms(t - 1));
+        check(concave, "renewal: prior marginal cost steps are strictly concave across T=1..6");
         // 9d. Adapts to a genuinely flat curve (and stays monotone)
         DraftPolicy fl(16);
         fl.set_renewal(cfg);
@@ -408,13 +413,17 @@ int main() {
         }
         check(mono, "renewal: pooled PAVA accept_rate is strictly monotone for unseen position");
         check(cal.accept_rate(4, 0.95) > 0.98, "renewal: unseen pos 4 inherits pooled high acceptance in bin 9");
-        // 9g. on_prompt() lets cost scale adapt quickly from 40 ms to 75 ms across prompt switch
+        // 9g. on_prompt() decays ridge weight <= 1.5 and shrinks lambda halfway toward 0.030
         DraftPolicy pr(16);
-        pr.set_renewal(cfg);
-        for (int i = 0; i < 200; ++i) pr.observe_cost(1, 40.0, 1.0);
+        DraftPolicy::RenewalCfg prcfg = cfg;
+        prcfg.warmup_rounds = 1;
+        pr.set_renewal(prcfg);
+        for (int i = 0; i < 200; ++i) pr.observe_cost(1, 40.0, 0.40);   // lam = 0.010 tok/ms
+        check(std::fabs(pr.lambda() - 0.010) < 1e-4, "renewal: pre-prompt lambda tracks 0.010 tok/ms");
         pr.on_prompt();
-        for (int i = 0; i < 6; ++i) pr.observe_cost(1, 75.0, 1.0);
-        check(pr.cost_ms(1) > 60.0, "renewal: on_prompt() adapts cost scale rapidly after domain switch");
+        check(std::fabs(pr.lambda() - 0.020) < 1e-4, "renewal: on_prompt() shrinks lambda halfway toward 0.030");
+        for (int i = 0; i < 4; ++i) pr.observe_cost(1, 75.0, 2.25);
+        check(pr.cost_ms(1) > 62.0, "renewal: on_prompt() adapts cost scale rapidly within 4 rounds");
         // 9h. Default-mode instance with enabled=false stays bit-for-bit identical to untouched DraftPolicy
         DraftPolicy a0(16), a1(16);
         a1.set_renewal(DraftPolicy::RenewalCfg{});
@@ -436,6 +445,30 @@ int main() {
         check(pl.accept_rate(0, 0.45) < 0.44 && pl.accept_rate(0, 0.90) > 0.92 &&
                   pl.accept_rate(0, 0.0) == 0.0 && pl.accept_rate(0, 1.0) == 1.0,
               "renewal: Platt prior corrects S-curve bias at mid/high confidence");
+        // 9j. Coupled ridge uncertainty gate (ridge_n < 4.0) replaces per-T exploratory probing
+        DraftPolicy rg(16);
+        DraftPolicy::RenewalCfg rgcfg = cfg;
+        rgcfg.warmup_rounds = 1;
+        rgcfg.slope_kappa = 0.0;
+        rg.set_renewal(rgcfg);
+        // Only observe T=1 and T=3 (T=4 never measured); C(r) = 40 + 20*x_r, lam = 0.030 -> dC(3->4) ~ 14.9, cut ~ 0.448
+        for (int i = 0; i < 30; ++i) {
+            rg.observe_cost(1, 40.0, 1.20);
+            rg.observe_cost(3, 40.0 + 20.0 * std::pow(2.0, 0.85), 0.030 * (40.0 + 20.0 * std::pow(2.0, 0.85)));
+        }
+        // q[2] = 0.36 is between probe_frac*lam*dC (~0.31) and lam*dC (~0.45): must NOT probe T=4 once s00 >= 4.0
+        const double q_rg[5] = {0.95, 0.90, 0.36, 0.10, 0.02};
+        check(rg.window(q_rg, 5, 16) == 3, "renewal: no exploratory probe of unmeasured T=4 once ridge_n >= 4.0");
+        rg.on_prompt();   // s00 <= 1.5 < 4.0, lam stays 0.030
+        check(rg.window(q_rg, 5, 16) == 4, "renewal: probes T=4 again when ridge_n < 4.0 after on_prompt()");
+        // 9k. prior_pos clamped >= 1e-6 (no NaN on unseen cell) and pool_ready_ reset on re-config with zero seen
+        DraftPolicy zp(16);
+        DraftPolicy::RenewalCfg zcfg = cfg;
+        zcfg.prior_pos = 0.0;
+        zp.set_renewal(zcfg);
+        const float f80[1] = {0.80f};
+        zp.observe_drafts(f80, 1, 1);
+        check(std::isfinite(zp.accept_rate(3, 0.50)), "renewal: prior_pos=0 is clamped >= 1e-6 (no NaN on unseen cell)");
         check(pr.cost_text().find("[aff=") != std::string::npos, "renewal: cost_text includes affine/lambda summary");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");

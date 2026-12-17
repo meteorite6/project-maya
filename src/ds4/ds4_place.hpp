@@ -147,6 +147,180 @@ inline Split split(int n_vram, int n_exp, bool cache, int recent_n, bool eligibl
     return s;
 }
 
+// ---- DS4_PLACE_JOINT=1: joint trunk + DSpark MTP VRAM placement (pure host arithmetic)
+
+// Dirichlet-smoothed per-expert routing probabilities (in expert index order 0..n_exp-1):
+//   p_hat[e] = (p[e] + alpha * n_exp * g_e) / (sum(p) + alpha * n_exp)
+// where g_e = gate_l2[e] / sum(gate_l2) (or 1 / n_exp if gate_l2 is null/short or has non-positive sum).
+// Non-finite or negative gate_l2 entries are treated as 0.
+inline std::vector<double> dirichlet_shares(const uint32_t* p, int n_exp, const float* gate_l2 = nullptr,
+                                            size_t gate_n = 0, double alpha = 10.0) {
+    std::vector<double> out;
+    if (n_exp <= 0) return out;
+    out.resize((size_t) n_exp, 0.0);
+    const double a = std::isfinite(alpha) ? std::max(0.0, alpha) : 0.0;
+    double gsum = 0.0;
+    if (gate_l2 != nullptr && gate_n >= (size_t) n_exp) {
+        for (int e = 0; e < n_exp; ++e) {
+            const double v = (double) gate_l2[e];
+            if (std::isfinite(v) && v > 0.0) {
+                out[(size_t) e] = v;
+                gsum += v;
+            }
+        }
+    }
+    const double unif = 1.0 / (double) n_exp;
+    for (int e = 0; e < n_exp; ++e) out[(size_t) e] = gsum > 0.0 ? out[(size_t) e] / gsum : unif;
+    double psum = 0.0;
+    if (p != nullptr)
+        for (int e = 0; e < n_exp; ++e) psum += (double) p[e];
+    const double prior_tot = a * (double) n_exp;
+    const double den = psum + prior_tot;
+    for (int e = 0; e < n_exp; ++e) {
+        const double pe = p != nullptr ? (double) p[e] : 0.0;
+        out[(size_t) e] = den > 0.0 ? (pe + prior_tot * out[(size_t) e]) / den : unif;
+    }
+    return out;
+}
+
+// Effective per-pick miss latency (ms) for a trunk layer given expert blob bytes and whether it uses IQ1_S.
+inline double trunk_ceff_ms(double blob_bytes, bool is_iq1s) {
+    const double b_mb = std::isfinite(blob_bytes) ? std::max(0.0, blob_bytes) / 1e6 : 0.0;
+    const double c_cpu = 0.017 * b_mb + (is_iq1s ? 0.115 : 0.100);
+    const double c_pcie = b_mb / 40.0;
+    const double c_disk = 0.0756 * b_mb;
+    const double c_ram = (c_cpu + c_pcie) > 0.0 ? (c_cpu * c_pcie) / (c_cpu + c_pcie) : 0.0;
+    const double p_cold = 0.03 + (b_mb > 9.0 ? 0.04 : 0.0);
+    return c_ram + p_cold * c_disk;
+}
+
+// Effective per-pick miss latency (ms) for a DSpark MTP layer.
+inline double mtp_ceff_ms(bool mtp_stream, double mtp_w = 1.0) {
+    const double w = std::isfinite(mtp_w) ? std::max(0.0, mtp_w) : 1.0;
+    return w * (mtp_stream ? 0.109 : 0.21);
+}
+
+struct JLayer {
+    int il = 0;                  // layer index (tie-break: larger il, matching place::queue)
+    int n_exp = 0;               // total routed experts in this layer
+    int k_exp = 0;               // experts routed per token (e.g. 6 trunk, 3 MTP)
+    int cap = -1;                // optional upper bound on slots (< 0: n_exp; e.g. explicit DS4_DRAFT_VRAM)
+    bool mtp = false;            // true for DSpark MTP block, false for trunk layer
+    double unit = 0.0;           // bytes per VRAM slot (ucount(l))
+    double tail_unit = 0.0;      // 256-aligned bytes per lendable trunk tail slot (0: ceil(unit/256)*256)
+    double c_eff = 0.0;          // effective per-pick miss latency (ms)
+    std::vector<double> share;   // routing probabilities (size n_exp; sorted descending internally)
+};
+
+struct JointCfg {
+    double t_trunk = 3.0;        // effective window size T_eff for trunk layers
+    double t_mtp = 4.2;          // effective window size T_eff for MTP layers
+    int trunk_floor = 4;         // minimum VRAM slots per trunk layer (clamped to cap / n_exp)
+    double need_with_ring = 0.0; // minimum lendable trunk tail bytes (sum_{!mtp} max(0, s_l - 1) * tail_unit)
+    bool reserve_spare = false;  // when true, slot k >= 2 prices static expert index k - 1 (expert_cache spare)
+};
+
+inline double joint_tail_unit(const JLayer& x) {
+    if (x.tail_unit > 0.0) return x.tail_unit;
+    return x.unit > 0.0 ? std::ceil(x.unit / 256.0) * 256.0 : 0.0;
+}
+
+// Total lendable trunk tail bytes matching place_experts' var_tail (at most min(slots, n_exp) - 1 slots per trunk layer).
+inline double joint_tail_bytes(const std::vector<JLayer>& q, const std::vector<int>& slots) {
+    double bytes = 0.0;
+    const size_t n = std::min(q.size(), slots.size());
+    for (size_t i = 0; i < n; ++i) {
+        if (q[i].mtp) continue;
+        const int lend = std::max(0, std::min(slots[i], q[i].n_exp) - 1);
+        bytes += (double) lend * joint_tail_unit(q[i]);
+    }
+    return bytes;
+}
+
+// Unified greedy max-heap over trunk and MTP layers maximizing marginal expected latency saved per byte:
+//   score(l, k) = c_eff * (1 - pow(1 - min(1.0, k_exp * s_hat), T_eff)) / unit
+// Enforces >= trunk_floor slots per trunk layer, optional per-layer cap, and the var_tail >= need_with_ring safety
+// invariant (deferring MTP slots while trunk_lend < need_with_ring if accepting them could starve trunk below
+// need_with_ring, then re-queuing them once trunk_lend >= need_with_ring). Returns false (leaving slots untouched)
+// only if the trunk floor itself exceeds budget.
+inline bool joint_queue(const std::vector<JLayer>& q, double budget, const JointCfg& cfg, std::vector<int>& slots) {
+    const size_t n = q.size();
+    std::vector<int> s(n, 0), lim(n, 0);
+    std::vector<std::vector<double>> sorted(n);
+    std::vector<double> tu(n, 0.0);
+    const int tf = std::max(std::max(0, cfg.trunk_floor), cfg.need_with_ring > 0.0 ? 1 : 0);
+    double used = 0.0, trunk_lend = 0.0, trunk_headroom = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const JLayer& x = q[i];
+        if (x.n_exp <= 0 || !(x.unit > 0.0) || !std::isfinite(x.unit)) continue;
+        lim[i] = std::max(0, std::min(x.n_exp, x.cap >= 0 ? x.cap : x.n_exp));
+        tu[i] = joint_tail_unit(x);
+        if (lim[i] == 0) continue;
+        sorted[i].assign((size_t) x.n_exp, 0.0);
+        const size_t copy_n = std::min((size_t) x.n_exp, x.share.size());
+        for (size_t e = 0; e < copy_n; ++e)
+            sorted[i][e] = std::isfinite(x.share[e]) && x.share[e] > 0.0 ? x.share[e] : 0.0;
+        std::sort(sorted[i].begin(), sorted[i].end(), std::greater<double>());
+        if (!x.mtp) {
+            s[i] = std::min(lim[i], tf);
+            used += (double) s[i] * x.unit;
+            trunk_lend += (double) std::max(0, s[i] - 1) * tu[i];
+            trunk_headroom += (double) std::max(0, lim[i] - std::max(1, s[i])) * tu[i];
+        }
+    }
+    if (used > budget) return false;
+    const double t_trunk = std::max(0.0, cfg.t_trunk);
+    const double t_mtp = std::max(0.0, cfg.t_mtp);
+    auto score = [&](size_t i, int k) -> double {
+        const JLayer& x = q[i];
+        const int j = cfg.reserve_spare ? std::clamp(k - 1, 0, x.n_exp - 1) : std::clamp(k, 0, x.n_exp - 1);
+        const double p_one = std::clamp((double) std::max(0, x.k_exp) * sorted[i][(size_t) j], 0.0, 1.0);
+        const double t_eff = x.mtp ? t_mtp : t_trunk;
+        const double p_win = 1.0 - std::pow(1.0 - p_one, t_eff);
+        return std::max(0.0, x.c_eff) * p_win / x.unit;
+    };
+    auto max_avail_trunk_unit = [&]() -> double {
+        double mu = 0.0;
+        for (size_t i = 0; i < n; ++i)
+            if (!q[i].mtp && s[i] < lim[i] && q[i].unit > mu) mu = q[i].unit;
+        return mu;
+    };
+    using Top = std::pair<double, std::pair<int, size_t>>;   // (score, (il, index in q))
+    std::priority_queue<Top> pq;
+    for (size_t i = 0; i < n; ++i)
+        if (s[i] < lim[i]) pq.push({score(i, s[i]), {q[i].il, i}});
+    std::vector<size_t> deferred_mtp;
+    while (!pq.empty()) {
+        const size_t i = pq.top().second.second;
+        pq.pop();
+        if (s[i] >= lim[i] || used + q[i].unit > budget) continue;
+        if (q[i].mtp && cfg.need_with_ring > 0.0 && trunk_lend < cfg.need_with_ring) {
+            const double deficit = cfg.need_with_ring - trunk_lend;
+            const double rem_after = budget - used - q[i].unit;
+            const double guard = max_avail_trunk_unit();
+            if (trunk_headroom < deficit || rem_after < deficit + guard) {
+                deferred_mtp.push_back(i);
+                continue;
+            }
+        }
+        const int prev = s[i]++;
+        used += q[i].unit;
+        if (!q[i].mtp && prev >= 1) {
+            const double was = trunk_lend;
+            trunk_lend += tu[i];
+            trunk_headroom = std::max(0.0, trunk_headroom - tu[i]);
+            if (was < cfg.need_with_ring && trunk_lend >= cfg.need_with_ring && !deferred_mtp.empty()) {
+                for (size_t mi : deferred_mtp)
+                    if (s[mi] < lim[mi]) pq.push({score(mi, s[mi]), {q[mi].il, mi}});
+                deferred_mtp.clear();
+            }
+        }
+        if (s[i] < lim[i]) pq.push({score(i, s[i]), {q[i].il, i}});
+    }
+    slots = std::move(s);
+    return true;
+}
+
 // ---- DS4_SPLIT: the group that runs each trunk layer
 // "a,b,..": the layers each group takes, in the groups' order - a count past the last group is left out, the layers
 // past the last count go to the last group (both as ever).  "n@g": the next n layers on group g, whichever its turn.

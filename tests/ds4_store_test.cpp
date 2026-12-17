@@ -973,6 +973,118 @@ void test_warm_queue_and_cancel(const Model& m) {
     }
 }
 
+void test_split_prob_and_victim_scan(const std::string& dir) {
+    static_assert(ExpertStore::slot_struct_bytes() <= 64, "Slot must fit in one 64B cache line");
+    EXPECT(ExpertStore::slot_struct_bytes() <= 64);
+    EXPECT(ExpertStore::kMaxVictimScan == 64);
+
+    // Build a compact 1-layer, 80-expert fake model so we can exceed kMaxVictimScan = 64 in one class.
+    constexpr int kMany = 80;
+    constexpr uint64_t kTiny[3] = {256, 256, 256};
+    Model bm;
+    bm.geo.resize(1);
+    uint64_t sz = 128;
+    bm.geo[0].n_exp = kMany;
+    for (int r = 0; r < 3; ++r) {
+        bm.geo[0].file[r] = 0;
+        bm.geo[0].off[r] = sz;
+        bm.geo[0].stride[r] = kTiny[r];
+        bm.geo[0].bytes[r] = kTiny[r];
+        sz += kMany * kTiny[r];
+    }
+    const std::string tag = std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string p = dir + "/ds4_store_test_many." + tag + ".bin";
+    std::FILE* o = std::fopen(p.c_str(), "wb");
+    EXPECT(o != nullptr);
+    if (o == nullptr) return;
+    std::vector<uint8_t> buf((size_t) sz);
+    for (uint64_t i = 0; i < sz; ++i) buf[(size_t) i] = byte_at(0, i);
+    EXPECT(std::fwrite(buf.data(), 1, buf.size(), o) == buf.size());
+    std::fclose(o);
+    bm.paths.push_back(p);
+    bm.files.buf.push_back(os::open_par(p));
+    bm.files.direct.push_back(os::kBadFd);
+    bm.files.paths.push_back(p);
+
+    const size_t sb = ExpertStore::layer_slot_bytes(bm.geo[0]);
+    std::string err;
+
+    {   // O(1) FIFO probation eviction under prior_heat_scale > 0, prob -> main promotion (touch + begin), pinned head.
+        ExpertStore::Cfg c;
+        c.budget = 70 * sb;
+        c.chunk_slots = 70;
+        c.policy = ExpertStore::kLfu;
+        c.readers = 2;
+        c.prior_heat_scale = 2.0f;
+        c.prior_heat_cap = 4.0f;
+        c.prob_frac = 0.05f;   // prob_cap = round(3.5) = 4
+        c.expert_weight.resize(1);
+        c.expert_weight[0].assign(kMany, 0.0f);
+        for (int e = 0; e < 66; ++e) c.expert_weight[0][(size_t) e] = 100.0f;   // seeded heat 2.0
+        for (int e = 66; e < 70; ++e) c.expert_weight[0][(size_t) e] = 10.0f;   // seeded heat 0.2
+        ExpertStore st;
+        EXPECT(st.init(c, bm.geo, bm.files, err));
+        std::vector<std::pair<int, int>> pre;
+        for (int e = 0; e < 70; ++e) pre.push_back({0, e});
+        EXPECT(st.preload(pre, 0) == 70);   // main: 69 (head) .. 0 (tail)
+        // Fill 4 probation slots (70..73): must evict lowest main (69..66), not each other.
+        for (int e : {70, 71, 72, 73}) ask(st, bm, 0, {e});
+        for (int e : {66, 67, 68, 69}) EXPECT(!st.has(0, e));
+        for (int e : {0, 65, 70, 71, 72, 73}) EXPECT(st.has(0, e));
+        // Promote 70 (prob_head) -> main_tail via touch() after acquire(touch=false); prob becomes [71, 72, 73].
+        const int s70 = st.acquire(0, 70, false);
+        EXPECT(s70 >= 0);
+        st.touch(0, 70);
+        if (s70 >= 0) st.unpin(s70);
+        st.note_heat(0, 71, 100.0f);   // stays at prob_head despite huge heat
+        ask(st, bm, 0, {74});          // n_prob 3 < 4: evicts oldest main (65), prob becomes [71, 72, 73, 74]
+        EXPECT(!st.has(0, 65) && st.has(0, 70) && st.has(0, 71) && st.has(0, 74));
+        ask(st, bm, 0, {75});          // n_prob 4 >= 4: pops prob_head (71) FIFO despite heat 101
+        EXPECT(!st.has(0, 71) && st.has(0, 70) && st.has(0, 64) && st.has(0, 75));
+        // Promote 72 (prob_head) -> main_tail via begin() hit; prob becomes [73, 74, 75].
+        const std::vector<uint8_t> h72 = ask(st, bm, 0, {72});
+        EXPECT(h72.size() == 1 && h72[0] == ExpertStore::kHit);
+        ask(st, bm, 0, {76});   // n_prob 3 < 4: evicts oldest main (64), prob becomes [73, 74, 75, 76]
+        ask(st, bm, 0, {77});   // n_prob 4 >= 4: pops prob_head (73)
+        EXPECT(!st.has(0, 64) && !st.has(0, 73) && st.has(0, 72) && st.has(0, 70));
+        // Pinned prob_head (74) is skipped in favor of next probation slot (75).
+        const int s74 = st.acquire(0, 74, false);
+        EXPECT(s74 >= 0);
+        ask(st, bm, 0, {78});
+        EXPECT(st.has(0, 74) && !st.has(0, 75) && st.has(0, 78));
+        if (s74 >= 0) st.unpin(s74);
+    }
+    {   // kMaxVictimScan = 64 cap + pinned-head fallback past 64.
+        ExpertStore::Cfg c;
+        c.budget = 66 * sb;
+        c.chunk_slots = 66;
+        c.policy = ExpertStore::kLfu;
+        c.readers = 2;
+        ExpertStore st;
+        EXPECT(st.init(c, bm.geo, bm.files, err));
+        std::vector<std::pair<int, int>> pre;
+        for (int e = 65; e >= 0; --e) pre.push_back({0, e});
+        EXPECT(st.preload(pre, 0) == 66);   // main: 0 (head), 1, ..., 63, 64, 65 (tail)
+        for (int e = 0; e < 64; ++e) st.note_heat(0, e, 10.0f);
+        st.note_heat(0, 64, 1.0f);    // 65th node from main_head (past kMaxVictimScan = 64)
+        st.note_heat(0, 65, 20.0f);   // 66th node
+        // Eligible slots exist in first 64: stops at 64 and evicts 0 (oldest heat 10), keeping 64 (heat 1).
+        ask(st, bm, 0, {70});
+        EXPECT(!st.has(0, 0) && st.has(0, 64) && st.has(0, 70));
+        // Pin all 64 head slots (1..64): victim() must continue past 64 and evict 65 (first eligible past 64).
+        std::vector<int> pins;
+        for (int e = 1; e <= 64; ++e) {
+            const int s = st.acquire(0, e, false);
+            EXPECT(s >= 0);
+            pins.push_back(s);
+        }
+        ask(st, bm, 0, {71});
+        EXPECT(st.counts().no_slot.load() == 0 && st.has(0, 71) && !st.has(0, 65) && st.has(0, 70));
+        for (int s : pins)
+            if (s >= 0) st.unpin(s);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1004,6 +1116,7 @@ int main(int argc, char** argv) {
     test_begin_protects_live_guess(m);
     test_acquire_spec_and_touch(m);
     test_warm_queue_and_cancel(m);
+    test_split_prob_and_victim_scan(dir);
     if (failures == 0) std::fprintf(stderr, "ds4_store_test: ALL OK\n");
     else std::fprintf(stderr, "ds4_store_test: %d FAILED\n", failures);
     return failures == 0 ? 0 : 1;

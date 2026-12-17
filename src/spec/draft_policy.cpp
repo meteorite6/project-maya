@@ -44,6 +44,9 @@ double platt(double c, double intercept, double slope) {
     return z >= 0.0 ? 1.0 / (1.0 + std::exp(-z)) : std::exp(z) / (1.0 + std::exp(z));
 }
 
+// Concave coupon-collector basis for the coupled renewal-reward cost model.
+double basis_x(int t, double gamma) { return t > 1 ? std::pow((double) (t - 1), gamma) : 0.0; }
+
 // Weighted Pool-Adjacent-Violators (non-decreasing) over n <= kMaxT + 1 blocks.
 void pava(const double* num, const double* wt, int n, double* out) {
     struct Blk {
@@ -76,8 +79,9 @@ DraftPolicy::DraftPolicy(int max_t, double margin)
 void DraftPolicy::set_renewal(const RenewalCfg& cfg) {
     renewal_ = cfg;
     renewal_.cost_rho = std::clamp(renewal_.cost_rho, 0.5, 0.9999);
-    renewal_.slope_prior = std::max(0.05, renewal_.slope_prior);
-    renewal_.slope_kappa = std::max(0.0, renewal_.slope_kappa);
+    renewal_.basis_gamma = std::isfinite(renewal_.basis_gamma) ? std::clamp(renewal_.basis_gamma, 0.1, 2.0) : 0.85;
+    renewal_.slope_prior = std::isfinite(renewal_.slope_prior) ? std::max(0.01, renewal_.slope_prior) : 0.22;
+    renewal_.slope_kappa = std::isfinite(renewal_.slope_kappa) ? std::max(0.0, renewal_.slope_kappa) : 1.0;
     renewal_.resid_alpha = std::clamp(renewal_.resid_alpha, 0.001, 1.0);
     renewal_.resid_prior = std::max(0.0, renewal_.resid_prior);
     renewal_.resid_clip = std::clamp(renewal_.resid_clip, 0.0, 0.9);
@@ -86,13 +90,17 @@ void DraftPolicy::set_renewal(const RenewalCfg& cfg) {
     renewal_.outlier_lo = std::max(1.05, renewal_.outlier_lo);
     renewal_.outlier_w = std::clamp(renewal_.outlier_w, 0.01, 1.0);
     renewal_.prompt_keep = std::clamp(renewal_.prompt_keep, 0.01, 1.0);
+    renewal_.prompt_ridge_cap = std::max(0.5, renewal_.prompt_ridge_cap);
+    renewal_.prompt_lam_cap = std::max(0.0, renewal_.prompt_lam_cap);
+    renewal_.lam_prior = std::isfinite(renewal_.lam_prior) ? std::max(1e-6, renewal_.lam_prior) : 0.030;
     renewal_.lam_alpha = std::clamp(renewal_.lam_alpha, 0.001, 1.0);
     renewal_.odds_decay = std::clamp(renewal_.odds_decay, 0.5, 1.0);
     renewal_.platt_intercept = std::isfinite(renewal_.platt_intercept) ? renewal_.platt_intercept : 0.0;
     renewal_.platt_slope = std::isfinite(renewal_.platt_slope) ? std::max(0.1, renewal_.platt_slope) : 1.0;
     renewal_.prior_pool = std::max(1e-6, renewal_.prior_pool);
-    renewal_.prior_pos = std::max(0.0, renewal_.prior_pos);
+    renewal_.prior_pos = std::max(1e-6, renewal_.prior_pos);
     renewal_.probe_frac = std::clamp(renewal_.probe_frac, 0.0, 2.0);
+    renewal_.probe_ridge_n = std::max(0.0, renewal_.probe_ridge_n);
     renewal_.stale_rounds = std::max(1.0, renewal_.stale_rounds);
     renewal_.warmup_rounds = std::max(0, renewal_.warmup_rounds);
     if (renewal_.enabled) {
@@ -100,6 +108,7 @@ void DraftPolicy::set_renewal(const RenewalCfg& cfg) {
         for (int p = 0; p < kOddsPos; ++p)
             for (int b = 0; b < kOddsBins; ++b) tot += seen_[(size_t) p][(size_t) b];
         if (tot > 0.0) rebuild_pool();
+        else pool_ready_ = false;
     }
 }
 
@@ -109,16 +118,21 @@ void DraftPolicy::on_prompt() {
     for (int k = 0; k < kBands; ++k) {
         RBand& rb = rb_[(size_t) k];
         if (rb.s00 > 0.0) {
-            double f = std::min(pk, 4.0 / rb.s00);
-            if (rb.s00 >= 1.0 && rb.s00 * f < 1.0) f = 1.0 / rb.s00;
+            double f = std::min(pk, renewal_.prompt_ridge_cap / rb.s00);
+            const double floor_n = std::min(rb.s00, 0.5);
+            if (rb.s00 * f < floor_n) f = floor_n / rb.s00;
             rb.s00 *= f;
             rb.s01 *= f;
             rb.s11 *= f;
             rb.sy0 *= f;
             rb.sy1 *= f;
         }
-        rb.lam_n = std::min(rb.lam_n * pk, 4.0);
-        for (int t = 1; t <= kMaxT; ++t) rb.rn[t] = std::min(rb.rn[t] * pk, 3.0);
+        if (rb.lam_n > 0.0 && rb.lam_ms > 0.0) {
+            const double shrunk_lam = 0.5 * (rb.lam_tok / rb.lam_ms + renewal_.lam_prior);
+            rb.lam_tok = shrunk_lam * rb.lam_ms;
+        }
+        rb.lam_n = std::min(rb.lam_n * pk, renewal_.prompt_lam_cap);
+        for (int t = 1; t <= kMaxT; ++t) rb.rn[t] = std::min(rb.rn[t] * pk, renewal_.prompt_ridge_cap);
         rb.prompt_rounds = 0;
     }
 }
@@ -166,14 +180,15 @@ void DraftPolicy::renewal_costs(int band, double out[kMaxT + 1]) const {
     out[0] = 0.0;
     const RBand& rb = rb_[(size_t) band];
     if (!(rb.s00 > 0.0)) {
-        for (int t = 1; t <= kMaxT; ++t) out[t] = kShape[t];
+        for (int t = 1; t <= kMaxT; ++t)
+            out[t] = 1.0 + renewal_.slope_prior * basis_x(t, renewal_.basis_gamma);
         return;
     }
     double a = 1.0, b = renewal_.slope_prior;
     affine_fit(band, a, b);
     double num[kMaxT], wt[kMaxT], mono[kMaxT];
     for (int t = 1; t <= kMaxT; ++t) {
-        const double aff = a + b * (kShape[t] - 1.0);
+        const double aff = a + b * basis_x(t, renewal_.basis_gamma);
         const bool is_stale =
             cost_n_[(size_t) band][t] > 0.0 && rounds_ - last_[(size_t) band][t] > renewal_.stale_rounds;
         const double eff_rn = is_stale ? 0.0 : rb.rn[t];
@@ -374,7 +389,7 @@ bool DraftPolicy::stale(int rows) const {
 }
 
 bool DraftPolicy::unsure(int rows) const {
-    if (renewal_.enabled) return rb_[(size_t) band_].rn[rows] < 2.0 || stale(rows);
+    if (renewal_.enabled) return rb_[(size_t) band_].s00 < renewal_.probe_ridge_n;
     return cost_n_[(size_t) band_][rows] < kProbes || stale(rows);
 }
 
@@ -477,7 +492,7 @@ void DraftPolicy::observe_cost(int rows, double ms, double committed_tokens) {
     if (renewal_.enabled) {
         if (!std::isfinite(ms)) return;
         RBand& rb = rb_[(size_t) band_];
-        const double x = kShape[rows] - 1.0;
+        const double x = basis_x(rows, renewal_.basis_gamma);
         const bool had = rb.s00 > 0.0;
         double pred = ms;
         if (had) {
@@ -491,8 +506,9 @@ void DraftPolicy::observe_cost(int rows, double ms, double committed_tokens) {
         const double w = had && (ms > hi || ms < lo) ? renewal_.outlier_w : 1.0;
         const double ms_c = std::clamp(ms, lo, hi);
         // Scale-invariant coupled affine ridge update (downweight leverage for rare T > 6 lookup windows).
-        const double x_ref = kShape[6] - 1.0;
-        const double wr = w / std::max(1.0, (x / x_ref) * (x / x_ref));
+        const double x_ref = std::max(1e-6, basis_x(6, renewal_.basis_gamma));
+        const double xr = x / x_ref;
+        const double wr = xr > 1.0 ? w / (xr * xr * xr) : w;
         const double rho = std::pow(renewal_.cost_rho, w);
         rb.s00 = rho * rb.s00 + wr;
         rb.s01 = rho * rb.s01 + wr * x;

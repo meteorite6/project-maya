@@ -1090,6 +1090,7 @@ struct Layer {
     uint16_t* i_wproj = nullptr;
     GateW gate_w;   // the router's weights: F32, or the pack's BF16 as it is (DeepSeek's inference computes the gate in
                     // F32: the kernels widen BF16 exactly, the same sums - gate())
+    std::vector<float> gate_l2;   // [n_exp] normalized ||W_g[e]||_2 row norms (DS4_PLACE_JOINT=1)
     uint8_t* win = nullptr;                     // [win] rows of kKvFp8 (kv_row_bytes)
     float *c_kv = nullptr, *c_score = nullptr;  // the compressor's partial group (ratio > 1)
     // a run of chunks' states on the way (feed_mark, feed_marks): the ring and the partial group as they were before a
@@ -3563,8 +3564,31 @@ struct Model::Impl {
         }
         return true;
     }
+    static bool place_joint_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_PLACE_JOINT");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    static double place_mtp_w() {
+        static const double w = [] {
+            const char* v = ds4_env("DS4_PLACE_MTP_W");
+            if (v == nullptr || v[0] == '\0') return 1.0;
+            const double x = std::atof(v);
+            return std::isfinite(x) && x >= 0.0 ? x : 1.0;
+        }();
+        return w;
+    }
+    static void normalize_row_l2(std::vector<float>& out, double sum) {
+        if (sum > 0.0) {
+            const double inv = 1.0 / sum;
+            for (float& x : out) x = (float) ((double) x * inv);
+        }
+    }
     // a float tensor (F32 / F16 / BF16) as F32 on the device
-    bool f32(Dev& d, const std::string& name, float*& p, std::string& err, size_t* acct, size_t want = 0) {
+    bool f32(Dev& d, const std::string& name, float*& p, std::string& err, size_t* acct, size_t want = 0,
+             std::vector<float>* l2_out = nullptr, int l2_rows = 0) {
         const Tensor* t = pk.get(name);
         if (t == nullptr) {
             err = name + ": not in the pack";
@@ -3597,6 +3621,23 @@ struct Model::Impl {
             err = name + ": " + std::to_string(n) + " values, expected " + std::to_string(want);
             return false;
         }
+        if (l2_out != nullptr && l2_rows > 0 && n % (size_t) l2_rows == 0) {
+            const size_t cols = n / (size_t) l2_rows;
+            l2_out->assign((size_t) l2_rows, 0.0f);
+            double sum = 0.0;
+            for (int r = 0; r < l2_rows; ++r) {
+                const float* row = v.data() + (size_t) r * cols;
+                double s2 = 0.0;
+                for (size_t c = 0; c < cols; ++c) {
+                    const double x = (double) row[c];
+                    s2 += x * x;
+                }
+                const double nr = std::sqrt(s2);
+                (*l2_out)[(size_t) r] = std::isfinite(nr) ? (float) nr : 0.0f;
+                if (std::isfinite(nr)) sum += nr;
+            }
+            normalize_row_l2(*l2_out, sum);
+        }
         if (!dalloc(d, p, n, err, acct)) return false;
         cudaSetDevice(d.id);
         CK(cudaMemcpy(p, v.data(), n * 4, cudaMemcpyHostToDevice));
@@ -3606,7 +3647,8 @@ struct Model::Impl {
     // are, half an F32 copy's bytes, read every token twice a layer (the gate and the next layer's guesses), with the
     // same bits (gemv_f32 widens each value exactly; DS4_ROUTER_CHECK=1 compares them at load) - another dtype as F32
     // (f32()).  0 (NVIDIA's default): the F32 copy for every dtype, as before
-    bool gate(Dev& d, const std::string& name, GateW& g, std::string& err, size_t* acct, size_t want) {
+    bool gate(Dev& d, const std::string& name, GateW& g, std::string& err, size_t* acct, size_t want,
+              std::vector<float>* l2_out = nullptr, int l2_rows = 0) {
 #if defined(MAYA_USE_HIP)
         constexpr bool kBf16Default = true;
 #else
@@ -3617,7 +3659,7 @@ struct Model::Impl {
         const Tensor* t = pk.get(name);
         if (keep_f32 || t == nullptr || t->dtype != "BF16") {
             float* p = nullptr;
-            if (!f32(d, name, p, err, acct, want)) return false;
+            if (!f32(d, name, p, err, acct, want, l2_out, l2_rows)) return false;
             g.f = p;
             return true;
         }
@@ -3629,6 +3671,24 @@ struct Model::Impl {
         if (!pk.read(*t, raw.data())) {
             err = name + ": read failed";
             return false;
+        }
+        if (l2_out != nullptr && l2_rows > 0 && want % (size_t) l2_rows == 0) {
+            const size_t cols = want / (size_t) l2_rows;
+            const uint16_t* s = (const uint16_t*) raw.data();
+            l2_out->assign((size_t) l2_rows, 0.0f);
+            double sum = 0.0;
+            for (int r = 0; r < l2_rows; ++r) {
+                const uint16_t* row = s + (size_t) r * cols;
+                double s2 = 0.0;
+                for (size_t c = 0; c < cols; ++c) {
+                    const double x = (double) bf16_to_f32(row[c]);
+                    s2 += x * x;
+                }
+                const double nr = std::sqrt(s2);
+                (*l2_out)[(size_t) r] = std::isfinite(nr) ? (float) nr : 0.0f;
+                if (std::isfinite(nr)) sum += nr;
+            }
+            normalize_row_l2(*l2_out, sum);
         }
         uint16_t* p = nullptr;
         if (!dalloc(d, p, want, err, acct)) return false;
@@ -8539,7 +8599,8 @@ struct Model::Impl {
                       f32(d, P + "hc_attn_base", l.hca_base, err, acct) && f32(d, P + "hc_ffn_fn", l.hcf_fn, err, acct) &&
                       f32(d, P + "hc_ffn_scale", l.hcf_scale, err, acct) &&
                       f32(d, P + "hc_ffn_base", l.hcf_base, err, acct) &&
-                      gate(d, P + "ffn.gate.weight", l.gate_w, err, acct, (size_t) l.n_exp * g.dim) &&
+                      gate(d, P + "ffn.gate.weight", l.gate_w, err, acct, (size_t) l.n_exp * g.dim,
+                           (mi == 0 && place_joint_on()) ? &l.gate_l2 : nullptr, l.n_exp) &&
                       f32(d, P + "ffn.gate.bias", l.gate_bias, err, acct, (size_t) l.n_exp) &&
                       (l.mtp || img_tok < 0 || pk.get(P + "ffn.gate.bias_vl") == nullptr ||
                        f32(d, P + "ffn.gate.bias_vl", l.gate_bias_vl, err, acct, (size_t) l.n_exp)) &&
@@ -9236,7 +9297,23 @@ struct Model::Impl {
         auto x3_lends = [&](int di) {
             return (size_t) di < chunks.size() && chunks[(size_t) di] != nullptr && chunks[(size_t) di]->x3_lend;
         };
+        auto borrow_tail_want = [&](size_t di) -> size_t {
+            if (chunk <= 0 || di >= chunks.size() || chunks[di] == nullptr || !chunks[di]->borrow || chunks[di]->tp_lend)
+                return 0;
+            Chunk& c = *chunks[di];
+            const char* br_env = std::getenv("DS4_BORROW_RING");
+            const int want_br = br_env != nullptr ? std::max(c.ring_n, std::atoi(br_env)) : 128;
+            const size_t ring_want =
+                (!c.x3_lend && !c.tp_lend && c.ring_stride > 0)
+                    ? align256((size_t) std::max(c.ring_n, want_br / Chunk::kParts * Chunk::kParts) * c.ring_stride)
+                    : 0;
+            const int bpart = c.borrow_all ? 3 : 2;
+            const size_t need_with_ring = lay_chunk(c, chunk, nullptr, bpart) + 256 + ring_want;
+            const size_t vneed = di == 0 && vis_mode == kVisTail ? vt.room_bytes() + 256 : 0;
+            return std::max(need_with_ring, vneed);
+        };
         std::vector<int> fit0(recent_fit >= 2 ? L.size() : 0, -1);
+        std::vector<std::vector<double>> joint_ph(L.size());
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             std::vector<double> mroom;   // each member's
             bool charged = false;
@@ -9308,6 +9385,90 @@ struct Model::Impl {
             for (const Layer& l : L)
                 if (l.grp == (int) gi && l.mtp && l.n_cls == 1)
                     for (int e = 0; e < l.n_exp; ++e) dseen = dseen || prof[(size_t) l.il * g.n_exp + e] > 0;
+            // (DS4_PLACE_JOINT=1: unified trunk + DSpark MTP greedy max-heap on 1 GPU, Dirichlet gate.weight L2 prior,
+            //  >= 4 trunk slots/layer floor, and var_tail >= need_with_ring safety invariant; falls back to legacy below)
+            bool joint_done = false;
+            double budget = 0.0;
+            if (place_joint_on() && mroom.size() == 1 && !rh_only() && std::getenv("DS4_PLACE_UNIFORM") == nullptr) {
+                const size_t di = (size_t) gm[0];
+                const double jbudget = mroom[0];
+                const double mtp_w = place_mtp_w();
+                const bool mtp_str = lane_mtp_stream();
+                std::vector<place::JLayer> jq;
+                std::vector<size_t> jli;
+                jq.reserve(L.size());
+                jli.reserve(L.size());
+                for (size_t li = 0; li < L.size(); ++li) {
+                    Layer& l = L[li];
+                    if (l.grp != (int) gi || l.n_cls != 1) continue;
+                    if (away(l.il)) {
+                        l.n_vram = 0;
+                        continue;
+                    }
+                    const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
+                    std::vector<double> ph = place::dirichlet_shares(
+                        p, l.n_exp, l.gate_l2.empty() ? nullptr : l.gate_l2.data(), l.gate_l2.size(), 10.0);
+                    place::JLayer jl;
+                    jl.il = l.il;
+                    jl.n_exp = l.n_exp;
+                    jl.k_exp = l.k_exp;
+                    jl.cap = l.mtp && !draft_vram.empty() ? vram_cap(l) : -1;
+                    jl.mtp = l.mtp;
+                    jl.unit = ucount(l);
+                    jl.tail_unit = (double) align256(unit(l));
+                    if (l.mtp) {
+                        jl.c_eff = place::mtp_ceff_ms(mtp_str, mtp_w);
+                    } else {
+                        const bool is_iq1s = l.lay.fmt == gg::kFmtMXFP4 &&
+                                             (gg::expert_type(l.lay, 0) == gg::iq::kIQ1_S ||
+                                              gg::expert_type(l.lay, 1) == gg::iq::kIQ1_S ||
+                                              gg::expert_type(l.lay, 2) == gg::iq::kIQ1_S);
+                        jl.c_eff = place::trunk_ceff_ms((double) l.blob, is_iq1s);
+                    }
+                    jl.share = ph;
+                    jq.push_back(std::move(jl));
+                    jli.push_back(li);
+                    joint_ph[li] = std::move(ph);
+                }
+                place::JointCfg jcfg;
+                jcfg.t_trunk = 3.0;
+                jcfg.t_mtp = 4.2;
+                jcfg.trunk_floor = 4;
+                jcfg.need_with_ring = (double) borrow_tail_want(di);
+                std::vector<int> js;
+                if (place::joint_queue(jq, jbudget, jcfg, js)) {
+                    int t_slots = 0, m_slots = 0, t_min = 1 << 30, t_max = 0;
+                    std::string m_vec;
+                    for (size_t i = 0; i < jq.size(); ++i) {
+                        Layer& l = L[jli[i]];
+                        l.n_vram = js[i];
+                        if (l.mtp) {
+                            m_slots += js[i];
+                            if (!m_vec.empty()) m_vec += ',';
+                            m_vec += std::to_string(js[i]);
+                        } else {
+                            t_slots += js[i];
+                            t_min = std::min(t_min, js[i]);
+                            t_max = std::max(t_max, js[i]);
+                        }
+                    }
+                    const double tail_b = place::joint_tail_bytes(jq, js);
+                    std::fprintf(stderr,
+                                 "ds4: joint placement: group %zu %.2f GB -> trunk %d slots (%d-%d/L), mtp %d [%s] "
+                                 "(stream=%d w=%.2f), var_tail %.2f / %.2f GB\n",
+                                 gi, jbudget / 1e9, t_slots, t_min == (1 << 30) ? 0 : t_min, t_max, m_slots,
+                                 m_vec.empty() ? "-" : m_vec.c_str(), mtp_str ? 1 : 0, mtp_w, tail_b / 1e9,
+                                 jcfg.need_with_ring / 1e9);
+                    budget = jbudget;
+                    joint_done = true;
+                } else {
+                    for (size_t li : jli) joint_ph[li].clear();
+                    std::fprintf(stderr,
+                                 "ds4: joint placement: group %zu trunk floor (%d/L) exceeds %.2f GB; falling back\n",
+                                 gi, jcfg.trunk_floor, jbudget / 1e9);
+                }
+            }
+            if (!joint_done) {
             // (DS4_DRAFT_VRAM: each block's hottest up to its cap, as room goes - the profile's rule below not asked)
             if (rh_only()) {   // (MAYA_MIXED_HELPER's experts-only helper: the lead runs its drafter, none here)
                 for (Layer& l : L)
@@ -9365,7 +9526,7 @@ struct Model::Impl {
                         }
                     if (mine > 0) mslots[mi] = mroom[mi] * mean / mine;
                 }
-            const double budget = *std::min_element(mslots.begin(), mslots.end());
+            budget = *std::min_element(mslots.begin(), mslots.end());
             double want = 0, seen = 0;
             for (const Layer& l : L)
                 if (l.grp == (int) gi && !l.mtp && l.n_cls == 1 && !away(l.il)) {
@@ -9446,6 +9607,7 @@ struct Model::Impl {
                     }
                 }
             }
+            }   // (!joint_done)
             if (o.verbose) {
                 int nv = 0, ne = 0;
                 for (const Layer& l : L)
@@ -9689,7 +9851,14 @@ struct Model::Impl {
             std::vector<int> order((size_t) l.n_exp);
             std::iota(order.begin(), order.end(), 0);
             const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
-            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return p[a] > p[b]; });
+            const size_t li_ord = (size_t) (&l - &L[0]);
+            if (!joint_ph[li_ord].empty() && joint_ph[li_ord].size() == (size_t) l.n_exp) {
+                const std::vector<double>& ph = joint_ph[li_ord];
+                std::stable_sort(order.begin(), order.end(),
+                                 [&](int a, int b) { return ph[(size_t) a] > ph[(size_t) b]; });
+            } else {
+                std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return p[a] > p[b]; });
+            }
             l.slot.assign((size_t) l.n_exp, -1);
             l.host.assign((size_t) l.n_exp, nullptr);
             if (l.n_cls > 1) {   // every expert in VRAM, slot e = expert e, class c's experts in its own arena
@@ -10395,15 +10564,15 @@ struct Model::Impl {
         c.pin_large_first = store_env("DS4_STORE_PIN_LARGE", 1.0) != 0;
         const int pin_prio_mode = (int) store_env("DS4_STORE_PIN_PRIO", 0.0);
         if (pin_prio_mode == 1) {
-            // Gain-per-byte priority: pin smaller, higher-PCIe-gain trunk classes (e.g. 6.91/7.65 MB) above 9.12 MB
-            // MTP (when DS4_MTP_PIN/DS4_MTP_STREAM=1) and 9.49-10.23 MB trunk classes so any unpinned tail lands on
-            // the largest, lowest-gain-per-byte class instead of 6.91 MB.
+            // Gain-per-byte priority across trunk classes (smaller blobs pinned first: e.g. 6.91/7.65 MB before
+            // 9.49-10.23 MB), strictly ranking ALL trunk classes above MTP so 100% of trunk stays pinned while any
+            // remaining pin budget pins the hottest MTP experts when DS4_MTP_PIN/DS4_MTP_STREAM=1.
             const bool mtp_pin = lane_mtp_pin();
             c.layer_pin_prio.assign(n_geo, 0.0f);
             for (const Layer& l : L) {
                 if (l.il < 0 || (size_t) l.il >= n_geo || geo[(size_t) l.il].n_exp == 0) continue;
-                if (l.mtp && !mtp_pin) continue;
-                c.layer_pin_prio[(size_t) l.il] = 1e9f / (float) std::max<size_t>(1, l.blob);
+                if (l.mtp) c.layer_pin_prio[(size_t) l.il] = mtp_pin ? 1.0f : 0.0f;
+                else c.layer_pin_prio[(size_t) l.il] = 1e9f / (float) std::max<size_t>(1, l.blob);
             }
         } else if (store_mtp && !lane_mtp_pin()) {
             // MTP layers are CPU-lane only by default (not PCIe-streamed): give them priority 0 so they never displace
@@ -15450,19 +15619,29 @@ struct Model::Impl {
         }();
         return mb;
     }
+    static int store_settle_min_n() {
+        static const int mn = [] {
+            const char* v = ds4_env("DS4_STORE_SETTLE_MIN_N");
+            return v != nullptr && v[0] != '\0' ? std::max(0, std::atoi(v)) : 256;
+        }();
+        return mn;
+    }
     bool vram_settle_on() const { return settle_ms() > 0.0 && o.expert_cache && !cache_ths.empty(); }
-    bool store_settle_on() const { return store_settle_mb() > 0.0 && store != nullptr; }
-    bool settle_on() const { return vram_settle_on() || store_settle_on(); }
+    bool store_settle_on(int n_tok = -1) const {
+        if (!(store_settle_mb() > 0.0 && store != nullptr)) return false;
+        return n_tok < 0 || n_tok >= store_settle_min_n();
+    }
+    bool settle_on(int n_tok = -1) const { return vram_settle_on() || store_settle_on(n_tok); }
     struct StoreWarmDn {
         int layer, e;
         uint32_t dn;
     };
     std::vector<StoreWarmDn> store_warm_dn;
     std::vector<uint32_t> prof_run0;   // (the profile before the run)
-    void settle_learn() {
+    void settle_learn(int n_tok = -1) {
         if (prof_run0.size() != prof.size()) return;
         const bool vram_on = vram_settle_on();
-        const bool sto_on = store_settle_on();
+        const bool sto_on = store_settle_on(n_tok);
         if (!vram_on && !sto_on) return;
         std::vector<uint8_t> in_sto;
         for (Layer& l : L) {
@@ -15487,8 +15666,8 @@ struct Model::Impl {
             }
         }
     }
-    void cache_settle() {
-        if (store_settle_on() && !store_warm_dn.empty()) {
+    void cache_settle(int n_tok = -1) {
+        if (store_settle_on(n_tok) && !store_warm_dn.empty()) {
             // Queue top prompt-recurring cold trunk experts onto ExpertStore's lowest-priority warm_q_ before the
             // VRAM settle loop so background NVMe reads overlap with cache_settle + seed_drafter + draft_().
             struct Ranked {
@@ -15609,6 +15788,15 @@ struct Model::Impl {
                 ahead_for[(size_t) j] = seq + (unsigned) a;
             }
             // Iterate rank-outer so higher-confidence guesses (rank 1..DS4_STORE_AHEAD_RANK) queue ahead of lower ones.
+            const bool sto_layer = store && store->covers(j);
+            const bool sto_scored = sto_layer && store_ahead && a == 1 && ln_ahead_auto_gate;
+            struct StoCand {
+                int e, best_r;
+                unsigned tok_mask;
+                float miss_p;
+            };
+            StoCand scands[kWin * kAhead1];
+            int nsc = 0;
             for (int i = 0; i < m; ++i)
                 for (int t = 0; t < T; ++t) {
                     const int e = r.ahead[t][(a - 1) * kAhead1 + i];
@@ -15618,8 +15806,21 @@ struct Model::Impl {
                     if ((fl[e] & 8) || !file_read(n, e)) continue;
                     // (the RAM store's experts: never read ahead into the page cache - selective rank-1..K guess
                     //  with DS4_STORE_AHEAD=1 using kGuessEvictCold so hot LFU experts are not evicted)
-                    const bool sto = store && store->covers(j);
-                    if (sto) {
+                    if (sto_layer) {
+                        if (sto_scored) {
+                            if ((fl[e] & 32) || t >= kWin) continue;
+                            const float pr = i < 6 ? ahead_p_hat[i] : std::min(0.25f, ahead_p_hat[5]);
+                            int k = -1;
+                            for (int u = 0; u < nsc; ++u)
+                                if (scands[u].e == e) { k = u; break; }
+                            const unsigned tb = 1u << t;
+                            if (k < 0) scands[nsc++] = {e, i, tb, 1.0f - pr};
+                            else if ((scands[k].tok_mask & tb) == 0u) {
+                                scands[k].tok_mask |= tb;
+                                scands[k].miss_p *= (1.0f - pr);
+                            }
+                            continue;
+                        }
                         if (!store_ahead || a > 1 || (store_ahead_rank > 0 && i >= store_ahead_rank) || (fl[e] & 32))
                             continue;
                         fl[e] |= 32;   // tried once per window (avoids repeat probes if already resident or queue full)
@@ -15643,6 +15844,27 @@ struct Model::Impl {
                         pf_want.push_back({file_part(n, e), n.region_bytes[(size_t) e]});   //  across two files: none)
                     ip_note_expert(n, e);   // (the Windows trimmer: prefetched pages enter this process's working set)
                 }
+            if (sto_scored && nsc > 0) {
+                std::sort(scands, scands + nsc, [](const StoCand& x, const StoCand& y) {
+                    if (x.miss_p != y.miss_p) return x.miss_p < y.miss_p;
+                    if (x.best_r != y.best_r) return x.best_r < y.best_r;
+                    return x.e < y.e;
+                });
+                const int lim = store_ahead_rank > 0 ? std::min(nsc, store_ahead_rank) : nsc;
+                const float min_p = ln_ahead_drop_p_set ? ln_ahead_drop_p : 0.22f;
+                for (int u = 0; u < lim; ++u) {
+                    if (1.0f - scands[u].miss_p < min_p) break;
+                    const int e = scands[u].e;
+                    if (fl[e] & 32) continue;
+                    fl[e] |= 32;
+                    if (store->guess(j, e, ExpertStore::kGuessEvictCold)) {
+                        fl[e] |= 8;
+                        if (disk_skip_auto && j < g.nl && sk_auto.on.load(std::memory_order_relaxed) && !in_ram(n, e))
+                            fl[e] |= 16;
+                        ++st.ahead_pf;
+                    }
+                }
+            }
         }
         if (pf_want.empty()) return;
         {
@@ -18778,6 +19000,22 @@ struct Model::Impl {
                         st.ahead_rank_hit[rk[e] - 1] += hit;
                     }
                 }
+                if (ln_ahead_auto_gate && !l.mtp && (size_t) li < ahead_rec.size() && ahead_rec[(size_t) li].seq == next) {
+                    // Online per-(token, rank) off-VRAM EMA calibration (file_read only) for DS4_PCIE_AHEAD_AUTO_GATE=1.
+                    const auto& rec = ahead_rec[(size_t) li];
+                    const int nt_c = std::min(T, rec.T);
+                    for (int t = 0; t < nt_c; ++t) {
+                        for (int i = 0; i < rec.m; ++i) {
+                            const int e = (int) rec.e[t][i];
+                            if (e < 0 || e >= l.n_exp || e >= (int) l.slot.size() || !file_read(l, e)) continue;
+                            bool hit = false;
+                            for (int k = 0; k < l.k_exp; ++k)
+                                if (r.ids[t][k] == e) { hit = true; break; }
+                            ahead_p_hat[i] = std::max(
+                                0.05f, std::min(0.98f, ahead_p_hat[i] + 0.005f * ((hit ? 1.0f : 0.0f) - ahead_p_hat[i])));
+                        }
+                    }
+                }
                 if (ahead_mode > 0 && !ahead_for.empty()) ahead_ask(li, r, next, T);
                 // the PCIe lane (a decoded token on a layer that streams): the picks it takes leave the CPU lane's, their
                 // copies start now (lane_take)
@@ -19048,6 +19286,15 @@ struct Model::Impl {
     int ln_ahead_fetch_n = -1;              // hybrid gate: <0 auto via ln_ahead_min_p, >=0 explicit fetch-gated prefix
     float ln_ahead_min_p = 0.70f;           // hybrid gate: auto threshold on (1 - miss_p) to start on fetch vs cpu
     float ln_ahead_drop_p = 0.0f;           // drop tail candidates with (1 - miss_p) < drop_p (0 = keep all)
+    bool ln_ahead_drop_p_set = false;       // true when DS4_PCIE_AHEAD_DROP_P was explicitly specified
+    bool ln_ahead_auto_gate = false;        // DS4_PCIE_AHEAD_AUTO_GATE=1: online off-VRAM p_hat + expected-makespan gate
+    struct AheadGuessRec {                  // serve_lane-only: a=1 rank 0..5 guesses per token for EMA calibration
+        unsigned seq = 0;
+        int T = 0, m = 0;
+        int16_t e[kWin][6] = {};
+    };
+    std::vector<AheadGuessRec> ahead_rec;   // lazily sized & owned exclusively by serve_lane
+    float ahead_p_hat[6] = {0.92f, 0.86f, 0.76f, 0.62f, 0.44f, 0.22f};   // serve_lane-only EMA until shutdown log
     unsigned ln_ahead_win_seq = 0;
     bool ln_ahead_pending = false;          // deferred SM prefetch launch until right before cudaGraphLaunch / post-enqueue
     bool ln_persist_res_on = false;         // tracks lane_ahead_set_persist_reserve state for two-phase window overlap
@@ -19598,12 +19845,18 @@ struct Model::Impl {
         ln_ahead_used.store(0, std::memory_order_relaxed);
         ln_ahead_probes.store(0, std::memory_order_relaxed);
         ln_ahead_hits.store(0, std::memory_order_relaxed);
+        {
+            const char* agv = ds4_env("DS4_PCIE_AHEAD_AUTO_GATE");
+            ln_ahead_auto_gate = agv != nullptr && agv[0] != '\0' && std::atoi(agv) != 0;
+            const char* dpv = ds4_env("DS4_PCIE_AHEAD_DROP_P");
+            ln_ahead_drop_p_set = dpv != nullptr && dpv[0] != '\0';
+            ln_ahead_drop_p = lane_ahead_cfg_prob("DS4_PCIE_AHEAD_DROP_P", 0.0f);
+        }
         if (mode == AheadMode::sm) {
             ln_ahead_gate = lane_ahead_cfg_gate();
             ln_ahead_threads = lane_ahead_cfg_threads();
             ln_ahead_fetch_n = lane_ahead_cfg_fetch_n();
             ln_ahead_min_p = lane_ahead_cfg_prob("DS4_PCIE_AHEAD_MIN_P", 0.70f);
-            ln_ahead_drop_p = lane_ahead_cfg_prob("DS4_PCIE_AHEAD_DROP_P", 0.0f);
             const unsigned long long timeout_ns = lane_ahead_cfg_timeout_ns();
             ln_ahead_sm.resize(ln_dev.size());
             bool any_sm = false;
@@ -19657,8 +19910,13 @@ struct Model::Impl {
                     if (ln_ahead_fetch_n >= 0) std::snprintf(hinfo, sizeof hinfo, " fetch_n=%d", ln_ahead_fetch_n);
                     else std::snprintf(hinfo, sizeof hinfo, " min_p=%.2f", ln_ahead_min_p);
                 }
-                char dinfo[32] = "";
-                if (ln_ahead_drop_p > 0.0f) std::snprintf(dinfo, sizeof dinfo, " drop_p=%.2f", ln_ahead_drop_p);
+                char dinfo[48] = "";
+                if (ln_ahead_auto_gate) {
+                    if (ln_ahead_drop_p_set) std::snprintf(dinfo, sizeof dinfo, " auto_gate=1 drop_p=%.2f", ln_ahead_drop_p);
+                    else std::snprintf(dinfo, sizeof dinfo, " auto_gate=1");
+                } else if (ln_ahead_drop_p > 0.0f) {
+                    std::snprintf(dinfo, sizeof dinfo, " drop_p=%.2f", ln_ahead_drop_p);
+                }
                 std::fprintf(stderr,
                              "ds4: PCIe ahead prefetch: CUDA%d %dx%d slots (%.1f MiB), mode=sm blocks=%d threads=%d "
                              "fetch_blocks=%d defer=%d gate=%s%s%s timeout=%ums\n",
@@ -19887,11 +20145,15 @@ struct Model::Impl {
             const uint64_t sm_drop = sm_db + sm_de + sm_skip;
             const double jsub = (double) std::max<uint64_t>(1, sm_jsub);
             const double gj = (double) std::max<uint64_t>(1, sm_gj);
+            char pinfo[96] = "";
+            if (ln_ahead_auto_gate)
+                std::snprintf(pinfo, sizeof pinfo, "; p_hat=[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f]", ahead_p_hat[0],
+                              ahead_p_hat[1], ahead_p_hat[2], ahead_p_hat[3], ahead_p_hat[4], ahead_p_hat[5]);
             std::fprintf(stderr,
                          "ds4: PCIe ahead prefetch: submitted %llu, issued %llu, landed %llu, used %llu, "
                          "dropped %llu, failed %llu; probes %llu hits %llu; mode sm; wins %llu/%llu timeouts %llu; "
                          "drop busy %llu exit %llu skip %llu aborted %llu; jobs sub %llu gpu %llu; "
-                         "us/job gate %.1f copy %.1f\n",
+                         "us/job gate %.1f copy %.1f%s\n",
                          (unsigned long long) sm_sub, (unsigned long long) sm_gi, (unsigned long long) sm_gl,
                          (unsigned long long) ln_ahead_used.load(std::memory_order_relaxed),
                          (unsigned long long) sm_drop, (unsigned long long) sm_lf,
@@ -19900,7 +20162,7 @@ struct Model::Impl {
                          (unsigned long long) sm_ws, (unsigned long long) sm_wl, (unsigned long long) sm_to,
                          (unsigned long long) sm_db, (unsigned long long) sm_de, (unsigned long long) sm_skip,
                          (unsigned long long) sm_ga, (unsigned long long) sm_jsub, (unsigned long long) sm_gj,
-                         (double) sm_gns / (1e3 * jsub), (double) sm_cns / (1e3 * gj));
+                         (double) sm_gns / (1e3 * jsub), (double) sm_cns / (1e3 * gj), pinfo);
         }
         pcie::AheadStats tot{};
         for (auto& ap : ln_ahead) {
@@ -19987,8 +20249,21 @@ struct Model::Impl {
         Cand cands[kWin * kAhead1];
         int nc = 0;
         const int nt = std::min(T, kWin);
+        if (ln_ahead_auto_gate && j < g.nl) {
+            if (ahead_rec.size() < (size_t) g.nl) ahead_rec.resize((size_t) g.nl);
+            AheadGuessRec& rec = ahead_rec[(size_t) j];
+            rec.seq = seq + 1u;
+            rec.T = nt;
+            rec.m = std::min(m, 6);
+            for (int t = 0; t < nt; ++t)
+                for (int i = 0; i < rec.m; ++i) {
+                    const int ge = r.ahead[t][i];
+                    rec.e[t][i] = (ge >= 0 && ge < 32767) ? (int16_t) ge : (int16_t) -1;
+                }
+        }
         for (int i = 0; i < m; ++i) {
-            const float pr = i < 6 ? kRankP[i] : 0.25f;
+            const float pr = ln_ahead_auto_gate ? (i < 6 ? ahead_p_hat[i] : std::min(0.25f, ahead_p_hat[5]))
+                                                : (i < 6 ? kRankP[i] : 0.25f);
             for (int t = 0; t < nt; ++t) {
                 const int e = r.ahead[t][i];
                 if (e < 0 || e >= n.n_exp || e >= (int) n.slot.size() || !file_read(n, e)) continue;
@@ -20013,8 +20288,24 @@ struct Model::Impl {
             if (a.best_r != b.best_r) return a.best_r < b.best_r;
             return a.e < b.e;
         });
-        if (ln_ahead_drop_p > 0.0f) {
-            const float max_miss = 1.0f - ln_ahead_drop_p;
+        float drop_p = ln_ahead_drop_p;
+        if (ln_ahead_auto_gate && !ln_ahead_drop_p_set) {
+            float p_star = 0.22f;
+            if (has_cpu) {
+                const pcie::Costs& kc = ln_cls[(size_t) nlc].cost;
+                if (kc.c > 0.0 && kc.p > 0.0) {
+                    // Both s_hit and c_tax are in ms (75.5 GB/s = 75.5e6 B/ms shared DDR5 ceiling).
+                    const float s_hit = (float) ((kc.c * kc.p) / (kc.c + kc.p));
+                    const float c_tax = 0.60f * ((float) n.blob / 75.5e6f);
+                    p_star = c_tax / (s_hit + c_tax);
+                } else {
+                    p_star = 0.37f;
+                }
+            }
+            drop_p = p_star;
+        }
+        if (drop_p > 0.0f) {
+            const float max_miss = 1.0f - drop_p;
             while (nc > 0 && cands[nc - 1].miss_p > max_miss + 1e-6f) --nc;
             if (nc == 0) return;
         }
@@ -26837,7 +27128,7 @@ struct Model::Impl {
         blas_wait();   // (the prompt path's GEMM warm-up, if it still runs: finished first)
         warm_end();   // (the last prompt's warm-up: this one streams what it needs)
         // (DS4_SETTLE_MS: the profile's counts before the run - what the run picked is the difference)
-        const bool settle = settle_on();
+        const bool settle = settle_on(n);
         if (settle) prof_run0 = prof;
         // (a prompt read in parts that kept its room: its next part finds it lent already - the same plan, the same
         //  chunk; any other run hands it back first)
@@ -27253,14 +27544,14 @@ struct Model::Impl {
         pos += took;
         st.tokens += took;
         const double trc_head = now_ms();
-        if (settle) settle_learn();
+        if (settle) settle_learn(took);
         cache_tick(took);
         const double trc_tick = now_ms();
         // (a part with more to come: the next part reads on, and the last one seeds the drafter - its last chunk's
         //  taps, as one call's; a part before the skip's cut never reaches the layers they are taken at - and settles
         //  the cache once, after the whole prompt)
         if (run_end) {
-            if (settle) cache_settle();
+            if (settle) cache_settle(took);
             warm_after(took);
         }
         // the drafter seeded from the run's last rows - when they went through every layer: not after a yield, nor a

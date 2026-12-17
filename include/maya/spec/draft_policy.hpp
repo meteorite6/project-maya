@@ -44,8 +44,9 @@ public:
     struct RenewalCfg {
         bool enabled = false;
         double cost_rho = 0.92;      // per-round forgetting factor for coupled affine ridge stats
-        double slope_prior = 1.0;    // prior ratio b / a on x_t = kShape[t] - 1.0 (1.0 == kShape)
-        double slope_kappa = 3.0;    // scale-invariant ridge penalty kappa * (b - slope_prior * a)^2
+        double basis_gamma = 0.85;   // concave coupon-collector exponent: x_t = (t > 1) ? pow(t - 1, gamma) : 0
+        double slope_prior = 0.22;   // prior ratio b / a on x_t (post-R9b overlap)
+        double slope_kappa = 1.0;    // scale-invariant ridge penalty kappa * (b - slope_prior * a)^2
         double resid_alpha = 0.08;   // EMA step for per-size relative residual around the affine curve
         double resid_prior = 12.0;   // shrinkage pseudo-count pulling per-size residual toward 0
         double resid_clip = 0.25;    // clamp relative residual to [-resid_clip, +resid_clip]
@@ -54,6 +55,9 @@ public:
         double outlier_lo = 2.0;     // lower clamp (predicted affine cost / outlier_lo)
         double outlier_w = 0.25;     // sample weight when clamped
         double prompt_keep = 0.20;   // on_prompt(): retained fraction of ridge / residual / lambda weight
+        double prompt_ridge_cap = 1.5; // on_prompt(): cap effective ridge sample weight s00
+        double prompt_lam_cap = 2.0;   // on_prompt(): cap effective throughput sample weight lam_n
+        double lam_prior = 0.030;      // on_prompt(): shrink lambda halfway toward this tok/ms prior
         double lam_alpha = 0.05;     // steady EMA step for ratio-of-EMAs throughput lambda = E[tok] / E[ms]
         double odds_decay = 0.985;   // per-cell decay for the acceptance table
         double platt_intercept = 0.0;// prior calibration sigmoid(intercept + slope * logit(c)) (0, 1 = identity)
@@ -61,6 +65,7 @@ public:
         double prior_pool = 2.0;     // pseudo-count anchoring pooled PAVA bins to their midpoints
         double prior_pos = 6.0;      // pseudo-count shrinking (pos, bin) toward the pooled PAVA curve
         double probe_frac = 0.70;    // probe an unsure larger size when q >= probe_frac * lambda * dC
+        double probe_ridge_n = 4.0;  // gate exploratory probing on coupled ridge weight s00 < probe_ridge_n
         double stale_rounds = 64.0;  // rounds without a sample after which a size's residual is ignored
         int warmup_rounds = 6;       // rounds of myopic ratio before Dinkelbach lambda activates
     };
