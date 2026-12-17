@@ -10558,12 +10558,15 @@ struct Model::Impl {
         const bool store_weighted = store_env("DS4_STORE_WEIGHTED", 1.0) != 0;
         bool has_weights = false;
         std::vector<double> geo_sb(n_geo, 1.0);
+        size_t mtp_off_bytes = 0, mtp_chunk_bytes = 0, total_off_bytes = 0;
         if (store_weighted) c.layer_resident.assign(n_geo, 0);
         if (want_lent == 1) c.layer_reserve.assign(n_geo, 0);
         if (store_weighted && !prof.empty()) c.expert_weight.assign(n_geo, {});
         for (const Layer& l : L) {
             if ((!store_mtp && l.mtp) || l.il < 0 || (size_t) l.il >= n_geo || geo[(size_t) l.il].n_exp == 0) continue;
-            geo_sb[(size_t) l.il] = (double) std::max<size_t>(1, ExpertStore::layer_slot_bytes(geo[(size_t) l.il]));
+            const size_t sb = std::max<size_t>(1, ExpertStore::layer_slot_bytes(geo[(size_t) l.il]));
+            geo_sb[(size_t) l.il] = (double) sb;
+            if (l.mtp) mtp_chunk_bytes = std::max(mtp_chunk_bytes, std::max<size_t>(1, c.chunk_slots) * sb);
             int res = 0, tail_n = 0;
             double sum = 0.0;
             const uint32_t* p = !prof.empty() ? prof.data() + (size_t) l.il * g.n_exp : nullptr;
@@ -10571,6 +10574,9 @@ struct Model::Impl {
                 if (!file_read(l, e)) {
                     ++res;
                     if (want_lent == 1 && is_tail_lent_slot(l, l.slot[(size_t) e])) ++tail_n;
+                } else {
+                    total_off_bytes += sb;
+                    if (l.mtp) mtp_off_bytes += sb;
                 }
                 if (p != nullptr) sum += (double) p[e];
             }
@@ -10589,15 +10595,70 @@ struct Model::Impl {
         if (!has_weights) c.expert_weight.clear();
         c.pin_large_first = store_env("DS4_STORE_PIN_LARGE", 1.0) != 0;
         const int pin_prio_mode = (int) store_env("DS4_STORE_PIN_PRIO", 0.0);
-        if (pin_prio_mode == 1) {
+        if (pin_prio_mode == 1 || pin_prio_mode == 2) {
             // Gain-per-byte priority across trunk classes (smaller blobs pinned first: e.g. 6.91/7.65 MB before
-            // 9.49-10.23 MB), strictly ranking ALL trunk classes above MTP so 100% of trunk stays pinned while any
-            // remaining pin budget pins the hottest MTP experts when DS4_MTP_PIN/DS4_MTP_STREAM=1.
+            // 9.49-10.23 MB). Mode 1 keeps trunk above MTP while at least 2 full MTP chunks (~64 slots) remain in the
+            // pin budget, promoting MTP to gain-per-byte rank (1e9 / l.blob) if the unpinned gap would otherwise starve
+            // it; mode 2 always places MTP at gain-per-byte rank when DS4_MTP_PIN/DS4_MTP_STREAM=1.
             const bool mtp_pin = lane_mtp_pin();
+            bool promote_mtp = (pin_prio_mode == 2) && mtp_pin;
+            if (pin_prio_mode == 1 && mtp_pin && store_mtp && c.pin_budget > 0 && c.budget > c.pin_budget) {
+                size_t mtp_est = 0, used = 0;
+                for (const Layer& l : L) {
+                    if (l.il < 0 || (size_t) l.il >= c.layer_reserve.size() || c.layer_reserve[(size_t) l.il] == 0) continue;
+                    const size_t sb = (size_t) geo_sb[(size_t) l.il];
+                    const size_t rsv_fit = used < c.budget ? (c.budget - used) / sb : 0;
+                    const size_t rsv_take = std::min(c.layer_reserve[(size_t) l.il], rsv_fit);
+                    used += rsv_take * sb;
+                    if (l.mtp) mtp_est += rsv_take * sb;
+                }
+                if (has_weights) {
+                    struct Cand {
+                        double hpb;
+                        float w;
+                        size_t sb;
+                        bool mtp;
+                    };
+                    std::vector<Cand> cands;
+                    for (const Layer& l : L) {
+                        if (l.il < 0 || (size_t) l.il >= c.expert_weight.size()) continue;
+                        const auto& ew = c.expert_weight[(size_t) l.il];
+                        if (ew.empty()) continue;
+                        const size_t sb = (size_t) geo_sb[(size_t) l.il];
+                        const double inv_sb = 1.0 / (double) sb;
+                        for (float w : ew)
+                            if (w > 0.0f) cands.push_back({(double) w * inv_sb, w, sb, l.mtp});
+                    }
+                    std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+                        return a.hpb != b.hpb ? a.hpb > b.hpb : a.w > b.w;
+                    });
+                    for (const Cand& x : cands) {
+                        if (used <= c.budget && x.sb <= c.budget - used) {
+                            used += x.sb;
+                            if (x.mtp) mtp_est += x.sb;
+                        }
+                    }
+                } else if (total_off_bytes > 0) {
+                    const size_t rem_b = c.budget > used ? c.budget - used : 0;
+                    mtp_est += (size_t) ((double) mtp_off_bytes *
+                                         std::min(1.0, (double) rem_b / (double) total_off_bytes));
+                }
+                const size_t mtp_floor = std::min(mtp_est, 2 * mtp_chunk_bytes);
+                const size_t gap = c.budget - c.pin_budget;
+                if (mtp_floor > 0 && gap > mtp_est - mtp_floor) {
+                    promote_mtp = true;
+                    std::fprintf(stderr,
+                                 "ds4: RAM store: pin_prio=1 unpinned gap %.2f GB would starve MTP (est %.2f GB) -> "
+                                 "promoting MTP to gain-per-byte rank (smaller trunk classes stay first)\n",
+                                 (double) gap / 1e9, (double) mtp_est / 1e9);
+                }
+            }
             c.layer_pin_prio.assign(n_geo, 0.0f);
             for (const Layer& l : L) {
                 if (l.il < 0 || (size_t) l.il >= n_geo || geo[(size_t) l.il].n_exp == 0) continue;
-                if (l.mtp) c.layer_pin_prio[(size_t) l.il] = mtp_pin ? 1.0f : 0.0f;
+                if (l.mtp)
+                    c.layer_pin_prio[(size_t) l.il] =
+                        !mtp_pin ? 0.0f : (promote_mtp ? 1e9f / (float) std::max<size_t>(1, l.blob) : 1.0f);
                 else c.layer_pin_prio[(size_t) l.il] = 1e9f / (float) std::max<size_t>(1, l.blob);
             }
         } else if (store_mtp && !lane_mtp_pin()) {
@@ -10637,7 +10698,7 @@ struct Model::Impl {
         store_lent = want_lent;
         const double avg_sb = store->slots_max() > 0 ? (double) store->budget_bytes() / (double) store->slots_max() : 0.0;
         char extra_cfg[128] = {};
-        if (c.prior_heat_scale > 0.0f || c.prob_frac > 0.0f || pin_prio_mode == 1)
+        if (c.prior_heat_scale > 0.0f || c.prob_frac > 0.0f || pin_prio_mode == 1 || pin_prio_mode == 2)
             std::snprintf(extra_cfg, sizeof extra_cfg, ", prior=%.2g/%.2g prob=%.2f pin_prio=%d",
                           (double) c.prior_heat_scale, (double) c.prior_heat_cap, (double) c.prob_frac, pin_prio_mode);
         std::fprintf(stderr, "ds4: RAM store (--ssd-cache): up to %zu experts across %zu size classes (avg %.1f MB, %.1f GB; "
@@ -10723,6 +10784,24 @@ struct Model::Impl {
             ln_zc = true;
             std::fprintf(stderr, "ds4: RAM store: %.1f GB GPU-pinned across %zu size classes: streamed experts pulled in place\n",
                          (double) store->pinned_bytes() / 1e9, store->num_classes());
+            if (store_mtp && lane_mtp_pin()) {
+                size_t mtp_held = 0, mtp_pin_n = 0, mtp_pin_b = 0;
+                std::vector<uint8_t> mtp_st;
+                for (const Layer& l : L) {
+                    if (!l.mtp || l.il < 0 || (size_t) l.il >= geo_sb.size() || !store->covers(l.il)) continue;
+                    store->has_layer(l.il, mtp_st);
+                    const size_t sb = (size_t) geo_sb[(size_t) l.il];
+                    for (uint8_t v : mtp_st) {
+                        if (v >= 1) ++mtp_held;
+                        if (v == 2) {
+                            ++mtp_pin_n;
+                            mtp_pin_b += sb;
+                        }
+                    }
+                }
+                std::fprintf(stderr, "ds4: RAM store: MTP %zu/%zu held experts GPU-pinned (%.2f GB)\n",
+                             mtp_pin_n, mtp_held, (double) mtp_pin_b / 1e9);
+            }
         }
         // From here on the store never calls GPU pin/unpin callbacks on its own threads (where cudaHostUnregister
         // would wait for the GPU while a lane kernel spins on the CPU lane); deferred work runs in store_drain().
@@ -25909,6 +25988,7 @@ struct Model::Impl {
         if (lc_n <= 0) return true;
         const double t0 = now_ms();
         if (cudaHostAlloc((void**) &lc_arena, (size_t) lc_n * lc_stride, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
             lc_arena = nullptr;
             lc_n = 0;
             (void) err;
