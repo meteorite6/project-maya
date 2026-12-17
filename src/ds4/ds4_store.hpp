@@ -110,6 +110,7 @@ public:
         // [layer][e] positive weight (e.g. per-layer normalized share; <= 0 excluded for VRAM-resident/unseen).
         std::vector<std::vector<float>> expert_weight;
         std::vector<int> layer_resident;   // optional [layer] VRAM-resident expert count (subtracted from total_exps)
+        std::vector<size_t> layer_reserve;   // optional [layer] minimum reserved slots (allocated before greedy/split)
         // When pin_budget > 0 && pin_budget < budget_bytes(), prioritize classes by max layer_pin_prio (or slot_bytes
         // when layer_pin_prio is empty and pin_large_first is true) via per-class whole-chunk pin caps.
         bool pin_large_first = false;
@@ -249,6 +250,7 @@ public:
                                    : 0;
             const size_t nr = (size_t) g.n_exp - res;
             sc.non_res_exps += nr;
+            if (l < cfg_.layer_reserve.size()) sc.reserve += std::min(nr, cfg_.layer_reserve[l]);
             total_cap += (uint64_t) g.n_exp * (uint64_t) sb;
             non_res_cap += (uint64_t) nr * (uint64_t) sb;
             if (l < cfg_.layer_pin_prio.size()) {
@@ -288,15 +290,19 @@ public:
                 return a.ci < b.ci;
             });
             for (SClass& sc : classes_) sc.nmax = 0;
-            // Reserve 1 slot per active class with non-resident capacity so no class can starve to 0.
+            // Reserve per-class floor slots (or 1 slot per active class with non-resident capacity so none starves to
+            // 0), clamped against cfg_.budget.  Explicit layer_reserve slots do not skip CPU-lane greedy candidates.
             std::vector<size_t> skip(classes_.size(), 0);
             for (size_t k = 0; k < classes_.size(); ++k) {
                 SClass& sc = classes_[k];
                 const size_t cap_c = (have_res && non_res_cap > 0) ? sc.non_res_exps : sc.total_exps;
-                if (cap_c > 0 && used_b + sc.slot_bytes <= cfg_.budget) {
-                    sc.nmax = 1;
-                    skip[k] = 1;
-                    used_b += sc.slot_bytes;
+                const size_t want_init = sc.reserve > 0 ? std::min(cap_c, sc.reserve) : (cap_c > 0 ? 1 : 0);
+                const size_t fit = used_b < cfg_.budget ? (cfg_.budget - used_b) / sc.slot_bytes : 0;
+                const size_t init_n = std::min(want_init, fit);
+                if (init_n > 0) {
+                    sc.nmax = init_n;
+                    skip[k] = (sc.reserve == 0) ? init_n : 0;
+                    used_b += init_n * sc.slot_bytes;
                 }
             }
             for (const Cand& x : cands) {
@@ -312,14 +318,30 @@ public:
                 }
             }
         } else {
-            // Split budget proportionally across size classes by each class's non-resident bytes (legacy: total_exps).
-            const uint64_t denom = (have_res && non_res_cap > 0) ? non_res_cap : total_cap;
+            // Split budget proportionally across size classes by each class's non-resident bytes (legacy: total_exps),
+            // honoring any per-class `reserve` slots first (clamped against cfg_.budget).
+            uint64_t denom = 0;
             for (SClass& sc : classes_) {
+                sc.nmax = 0;
                 const size_t ex = (have_res && non_res_cap > 0) ? sc.non_res_exps : sc.total_exps;
-                const double share = (double) ((uint64_t) ex * (uint64_t) sc.slot_bytes) / (double) denom;
-                const size_t want = (size_t) ((double) cfg_.budget * share / (double) sc.slot_bytes);
-                sc.nmax = std::min(ex, want);
-                used_b += sc.nmax * sc.slot_bytes;
+                const size_t fit = used_b < cfg_.budget ? (cfg_.budget - used_b) / sc.slot_bytes : 0;
+                const size_t init_n = std::min(std::min(ex, sc.reserve), fit);
+                sc.nmax = init_n;
+                used_b += init_n * sc.slot_bytes;
+                denom += (uint64_t) (ex - init_n) * (uint64_t) sc.slot_bytes;
+            }
+            const size_t rem_b = cfg_.budget > used_b ? cfg_.budget - used_b : 0;
+            if (denom > 0 && rem_b > 0) {
+                for (SClass& sc : classes_) {
+                    const size_t ex = (have_res && non_res_cap > 0) ? sc.non_res_exps : sc.total_exps;
+                    const size_t rem_ex = ex > sc.nmax ? ex - sc.nmax : 0;
+                    const double share = (double) ((uint64_t) rem_ex * (uint64_t) sc.slot_bytes) / (double) denom;
+                    const size_t want = (size_t) ((double) rem_b * share / (double) sc.slot_bytes);
+                    const size_t fit = used_b < cfg_.budget ? (cfg_.budget - used_b) / sc.slot_bytes : 0;
+                    const size_t add = std::min(rem_ex, std::min(want, fit));
+                    sc.nmax += add;
+                    used_b += add * sc.slot_bytes;
+                }
             }
         }
         // Distribute remaining budget round-robin: first up to non-resident capacity, then up to total_exps.
@@ -943,7 +965,7 @@ public:
 
     /// An expert whose bytes are in memory already (src[r]: its matrix r) copied into a slot - one given up for it if
     /// need be - and held from now on.  False: it is here already, or no slot could be had.
-    bool put(int layer, int e, const uint8_t* const src[3]) {
+    bool put(int layer, int e, const uint8_t* const src[3], bool protect = false) {
         if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) return false;
         int s;
         {
@@ -952,12 +974,15 @@ public:
             s = take_slot(cls_of_[(size_t) layer], true, layer, false);
             if (s < 0) return false;
             Slot& sp = slots_[(size_t) s];   // (loading, pinned: nothing takes it while the copy runs)
+            SClass& sc = classes_[(size_t) sp.cls];
             sp.layer = layer;
             sp.e = e;
             sp.pin = 1;
             sp.guess = false;
             sp.prob = false;
             sp.warm = false;
+            sp.keep = protect && (sc.n_keep + 1 < sc.nalloc);
+            if (sp.keep) ++sc.n_keep;
             sp.state = kLoading;
             sp.bad.store(false, std::memory_order_relaxed);
             sp.left.store(1, std::memory_order_relaxed);
@@ -1033,6 +1058,31 @@ public:
         if (!(delta > 0.0f && delta < 1e9f)) return;
         std::lock_guard<std::mutex> lk(mu_);
         heat_[(size_t) layer][(size_t) e] += delta;
+    }
+    /// Mark or unmark a ready slot as eviction-protected (`keep`).  Returns false if (layer, e) is absent/not ready or
+    /// if enabling protection would leave zero evictable slots in its class (`n_keep + 1 >= nalloc`).  `shrink()` still
+    /// reclaims protected chunks under low-RAM pressure.
+    bool set_protect(int layer, int e, bool on) {
+        if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        const int s = where_[(size_t) layer][(size_t) e];
+        if (s < 0) return false;
+        settle(s);
+        Slot& sp = slots_[(size_t) s];
+        if (sp.state != kReady || sp.layer != layer || sp.e != e) return false;
+        SClass& sc = classes_[(size_t) sp.cls];
+        if (on) {
+            if (!sp.keep) {
+                if (sc.n_keep + 1 >= sc.nalloc) return false;
+                sp.keep = true;
+                ++sc.n_keep;
+                move_to_main_back(s);
+            }
+        } else if (sp.keep) {
+            sp.keep = false;
+            if (sc.n_keep > 0) --sc.n_keep;
+        }
+        return true;
     }
     /// current LFU heat for (layer, e) (0 if uncovered)
     float heat(int layer, int e) const {
@@ -1167,7 +1217,7 @@ private:
         size_t chunk_slots = 32;
         size_t first = 0, nmax = 0, nalloc = 0;
         size_t total_exps = 0, non_res_exps = 0;
-        size_t pin_cap = 0, pinned_bytes = 0, n_guess = 0, n_prob = 0, prob_cap = 0;
+        size_t pin_cap = 0, pinned_bytes = 0, n_guess = 0, n_prob = 0, prob_cap = 0, reserve = 0, n_keep = 0;
         uint32_t ghost_seq = 0;
         float pin_prio = 0.0f;
         bool has_pin_prio = false;
@@ -1188,6 +1238,7 @@ private:
         int prev = -1, next = -1;           // the policy's order (oldest first): every slot not free
         std::atomic<int> left{0};           // its matrices' reads still to land
         std::atomic<bool> bad{false};       // a read failed
+        bool keep = false;                  // eviction-protected (e.g. lent VRAM mirror); shrink() may still reclaim
     };
     static_assert(sizeof(Slot) <= 64, "Slot should fit in one 64-byte cache line");
 
@@ -1316,6 +1367,10 @@ private:
             sp.guess = false;
         }
         promote_prob_unlinked(s);
+        if (sp.keep) {
+            if (classes_[(size_t) sp.cls].n_keep > 0) --classes_[(size_t) sp.cls].n_keep;
+            sp.keep = false;
+        }
         sp.warm = false;
         sp.state = kFree;
         classes_[(size_t) sp.cls].free.push_back(s);
@@ -1361,6 +1416,7 @@ private:
         sp.guess = guess;
         sp.prob = prob;
         sp.warm = false;
+        sp.keep = false;
         if (guess) ++sc.n_guess;
         if (prob) ++sc.n_prob;
         sp.state = kLoading;
@@ -1456,7 +1512,7 @@ private:
                     settle(s);
                     if (!sc.free.empty()) return -1;
                 }
-                if (sp.state == kReady && sp.pin == 0 && !is_live_guess(sp, for_layer)) return s;
+                if (sp.state == kReady && sp.pin == 0 && !sp.keep && !is_live_guess(sp, for_layer)) return s;
                 s = nx;
             }
         }
@@ -1470,7 +1526,7 @@ private:
                     settle(s);
                     if (!sc.free.empty()) return true;   // failed read freed a slot
                 }
-                if (sp.state == kReady && sp.pin == 0 && !is_live_guess(sp, for_layer)) {
+                if (sp.state == kReady && sp.pin == 0 && !sp.keep && !is_live_guess(sp, for_layer)) {
                     if (cfg_.policy == kLru) {
                         if (best < 0) best = s;
                         return false;
@@ -1512,7 +1568,7 @@ private:
                     settle(s);
                     if (!sc.free.empty()) return -2;   // freed a slot
                 }
-                if (sp.state == kReady && sp.pin == 0 && !is_live_guess(sp, for_layer) &&
+                if (sp.state == kReady && sp.pin == 0 && !sp.keep && !is_live_guess(sp, for_layer) &&
                     (sp.guess || (zero_min && heat_[(size_t) sp.layer][(size_t) sp.e] == 0.0f)))
                     return s;
                 s = nx;

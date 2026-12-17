@@ -2168,11 +2168,28 @@ struct Model::Impl {
     // Null: off - the page cache, as before.  (Declared before ln_pool: the PCIe lane's readers copy out of it)
     std::unique_ptr<ExpertStore> store;
     bool store_split = true, store_put = true, store_ahead = false, store_flow = true;
-    int store_ahead_rank = 3, store_readers = 0;
+    int store_ahead_rank = 3, store_readers = 0, store_lent = 0;
+    static int store_lent_cfg() {
+        const char* v = std::getenv("DS4_STORE_LENT");
+        if (v == nullptr) return 0;
+        const int m = std::atoi(v);
+        return (m == 1 || m == 2) ? m : 0;
+    }
+    static bool is_tail_lent_slot(const Layer& l, int sl) {
+        return !l.mtp && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && l.n_main < l.n_slots && sl >= l.n_main;
+    }
     // an expert the CPU lane would read from the files that the store covers
     // (not one held out of VRAM between a prompt's parts: it goes back)
     bool store_reads(const Layer& l, int e) const {
         return store && store->covers(l.il) && file_read(l, e) && !held_out(l, e);
+    }
+    // Like store_reads(), also covering tail-lent VRAM slots (slot >= pv_n) during chunked prefill when DS4_STORE_LENT
+    // mirrors them in `store` (used only by flow_push / flow_pump so global file_read() semantics stay unchanged).
+    bool store_flow_reads(const Layer& l, int e) const {
+        if (!store || !store->covers(l.il) || e < 0 || (size_t) e >= l.slot.size() || held_out(l, e)) return false;
+        if (file_read(l, e)) return true;
+        return store_lent != 0 && l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] >= l.pv_n &&
+               (l.ram.empty() || l.ram[(size_t) e] < 0) && (l.helper.empty() || l.helper[(size_t) e] == nullptr);
     }
     // MAYA_DS4_DISK_SKIP_W (experimental opt-in, CHANGES THE ANSWERS; 0 = off): on the small windows (decode, a
     // draft's check - never the prompt path) the CPU lane leaves out a routed expert whose share of its token's route
@@ -5809,6 +5826,9 @@ struct Model::Impl {
                             cp->pre_map.resize((size_t) g.nl);
                             for (int il = 0; il < g.nl; ++il) cp->pre_map[(size_t) il].assign((size_t) L[(size_t) il].n_exp, -1);
                         }
+                        if (o.verbose)
+                            std::fprintf(stderr, "ds4: prompt staging: %d demand slots, %d prefetch slots (%.2f GB pinned)\n",
+                                         cp->S, cp->pre_n, (double) (cp->S + cp->pre_n) * (double) cp->stage_stride / 1e9);
                     }
                     // the flow's readers pinned on the GPU's own node (a host of two nodes or more: left where the OS
                     // put them before, they drifted across sockets - the staged bytes and the arena part they feed on
@@ -7655,7 +7675,7 @@ struct Model::Impl {
             return;
         }
         // Direct zero-copy DMA from CUDA-pinned RAM ExpertStore (bypasses c.stage, IoQueue, memcpy, and c.lc)
-        if (!in_ram && store_flow && store_reads(l, e)) {
+        if (!in_ram && store_flow && store_flow_reads(l, e)) {
             const int sto = store->acquire(l.il, e, /*touch_policy=*/false);
             if (sto >= 0) {
                 it.sto = sto;
@@ -8087,7 +8107,7 @@ struct Model::Impl {
                 const int cs = copy_mode && it.ram != nullptr ? l.ram[(size_t) it.e] : -1;   // (a copy's slot)
                 // (the RAM store holds a file item's expert: copied out of its slot by io as a RAM-tier one is - the
                 //  same bytes, no read - and pinned until the copy has landed; DS4_STORE_FLOW=0: read as before)
-                if (it.sto < 0 && store_flow && it.ram == nullptr && it.hsrc == nullptr && it.keep == nullptr && store_reads(l, it.e))
+                if (it.sto < 0 && store_flow && it.ram == nullptr && it.hsrc == nullptr && it.keep == nullptr && store_flow_reads(l, it.e))
                     it.sto = store->acquire(l.il, it.e, /*touch_policy=*/false);
                 const bool sto_contig = it.sto >= 0 && l.nm == 1 && !it.dpart &&
                                         l.lay.trellis[2] + mx_part_bytes(l, 2) <= c.stage_stride;
@@ -10391,8 +10411,10 @@ struct Model::Impl {
             cap_lane += lsb * (uint64_t) l_lane;
         }
         if (lane == 0) return off(copy_mode ? "every CPU-lane expert is copied into RAM" : "no expert is read in place");
+        const bool borrow_ok = has_lent_borrow();
+        const int want_lent = borrow_ok ? store_lent_cfg() : 0;
         const bool spare = store_env("DS4_STORE_SPARE", 1) != 0;
-        const uint64_t cap = spare ? cap_all : cap_lane;
+        const uint64_t cap = (spare || want_lent == 1) ? cap_all : cap_lane;
         const double req = store_request();
         const uint64_t avail_now = ram_room();
         const os::Commit com = os::commit();
@@ -10404,8 +10426,7 @@ struct Model::Impl {
             max_blob_all = std::max(max_blob_all, l.blob);
             if (!l.mtp && l.lay.fmt == gg::kFmtMXFP4) max_blob = std::max(max_blob, l.blob);
         }
-        const bool borrow_ok = has_lent_borrow();
-        if (borrow_ok && !lent_ram_lazy())
+        if (borrow_ok && !lent_ram_lazy() && want_lent == 0)
             post_pin_bytes += (uint64_t) (lent_ram_req_gb(avail_now) * 1073741824.0);
         if (chunk > 0) {
             const size_t stride_est = max_blob > 0 ? ((max_blob + 16383) & ~(size_t) 4095) : (size_t) (9ULL << 20);
@@ -10538,18 +10559,23 @@ struct Model::Impl {
         bool has_weights = false;
         std::vector<double> geo_sb(n_geo, 1.0);
         if (store_weighted) c.layer_resident.assign(n_geo, 0);
+        if (want_lent == 1) c.layer_reserve.assign(n_geo, 0);
         if (store_weighted && !prof.empty()) c.expert_weight.assign(n_geo, {});
         for (const Layer& l : L) {
             if ((!store_mtp && l.mtp) || l.il < 0 || (size_t) l.il >= n_geo || geo[(size_t) l.il].n_exp == 0) continue;
             geo_sb[(size_t) l.il] = (double) std::max<size_t>(1, ExpertStore::layer_slot_bytes(geo[(size_t) l.il]));
-            int res = 0;
+            int res = 0, tail_n = 0;
             double sum = 0.0;
             const uint32_t* p = !prof.empty() ? prof.data() + (size_t) l.il * g.n_exp : nullptr;
             for (int e = 0; e < l.n_exp; ++e) {
-                if (!file_read(l, e)) ++res;
+                if (!file_read(l, e)) {
+                    ++res;
+                    if (want_lent == 1 && is_tail_lent_slot(l, l.slot[(size_t) e])) ++tail_n;
+                }
                 if (p != nullptr) sum += (double) p[e];
             }
-            if (!c.layer_resident.empty()) c.layer_resident[(size_t) l.il] = res;
+            if (!c.layer_resident.empty()) c.layer_resident[(size_t) l.il] = res - tail_n;
+            if (!c.layer_reserve.empty()) c.layer_reserve[(size_t) l.il] = (size_t) tail_n;
             if (!c.expert_weight.empty() && p != nullptr && sum > 0.0) {
                 auto& ew = c.expert_weight[(size_t) l.il];
                 ew.assign((size_t) l.n_exp, 0.0f);
@@ -10608,6 +10634,7 @@ struct Model::Impl {
         store_ahead = store_env("DS4_STORE_AHEAD", 0.0) != 0;
         store_ahead_rank = std::max(0, std::min(kAhead1, (int) store_env("DS4_STORE_AHEAD_RANK", 3.0)));
         store_flow = store_env("DS4_STORE_FLOW", 1.0) != 0;
+        store_lent = want_lent;
         const double avg_sb = store->slots_max() > 0 ? (double) store->budget_bytes() / (double) store->slots_max() : 0.0;
         char extra_cfg[128] = {};
         if (c.prior_heat_scale > 0.0f || c.prob_frac > 0.0f || pin_prio_mode == 1)
@@ -10621,6 +10648,24 @@ struct Model::Impl {
                      has_weights ? ", weighted share/byte" : "", extra_cfg, c.floor / 1e9);
         if (store_env("DS4_STORE_PRELOAD", 1.0) != 0) {
             std::vector<std::pair<int, int>> list;
+            std::vector<std::pair<int, int>> lent_vram;
+            if (store_lent == 1) {
+                for (const Layer& l : L)
+                    if (store->covers(l.il) && is_tail_lent_slot(l, l.n_main))
+                        for (int e = 0; e < l.n_exp; ++e)
+                            if (l.slot[(size_t) e] >= l.n_main) lent_vram.push_back({l.il, e});
+                std::sort(lent_vram.begin(), lent_vram.end(),
+                          [&](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+                              const Layer &la = L[(size_t) a.first], &lb = L[(size_t) b.first];
+                              const int da = la.slot[(size_t) a.second] - la.n_main;
+                              const int db = lb.slot[(size_t) b.second] - lb.n_main;
+                              if (da != db) return da > db;
+                              if (a.first != b.first) return a.first < b.first;
+                              return a.second < b.second;
+                          });
+                list.insert(list.end(), lent_vram.begin(), lent_vram.end());
+            }
+            const size_t hot_start = list.size();
             for (const auto& x : hot)
                 if (store->covers(x.first)) list.push_back(x);
             // Drop DS4_COPY_FAIR round-robin skew when weighted class budgeting is active (unless explicitly set).
@@ -10630,10 +10675,10 @@ struct Model::Impl {
                     const auto& ew = c.expert_weight[(size_t) x.first];
                     return (size_t) x.second < ew.size() ? (double) ew[(size_t) x.second] / geo_sb[(size_t) x.first] : 0.0;
                 };
-                std::stable_sort(list.begin(), list.end(),
+                std::stable_sort(list.begin() + (std::ptrdiff_t) hot_start, list.end(),
                                  [&](const std::pair<int, int>& a, const std::pair<int, int>& b) { return score(a) > score(b); });
             }
-            const size_t n_hot = list.size();
+            const size_t n_hot = list.size() - hot_start;
             if (spare) {   // (the VRAM experts, the profile's least counted first)
                 std::vector<std::pair<uint32_t, std::pair<int, int>>> v;
                 for (const Layer& l : L)
@@ -10647,11 +10692,33 @@ struct Model::Impl {
                 if (store->covers(x.first)) list.push_back(x);
             const double t0 = now_ms();
             const size_t n = store->preload(list, 0);
+            size_t n_lent_loaded = 0, n_lent_prot = 0;
+            double prot_b = 0.0;
+            if (store_lent == 1) {
+                for (const auto& x : lent_vram) {
+                    if (store->has(x.first, x.second)) ++n_lent_loaded;
+                    if (store->set_protect(x.first, x.second, true)) {
+                        ++n_lent_prot;
+                        prot_b += geo_sb[(size_t) x.first];
+                    }
+                }
+            }
+            const size_t n_hot_loaded = std::min(n > n_lent_loaded ? n - n_lent_loaded : (size_t) 0, n_hot);
             std::fprintf(stderr, "ds4: RAM store: %zu experts read in at load (%.1f GB, %.1f s) - the profile's hottest "
                                  "CPU-lane experts first (%zu)%s\n",
-                         n, n * avg_sb / 1e9, (now_ms() - t0) / 1000.0, std::min(n, n_hot),
+                         n, n * avg_sb / 1e9, (now_ms() - t0) / 1000.0, n_hot_loaded,
                          spare ? ", then the VRAM ones it counts least (DS4_STORE_SPARE)" : "");
+            if (store_lent == 1)
+                std::fprintf(stderr, "ds4: RAM store: %zu/%zu tail-borrowable lent experts' mirrors protected "
+                                     "(%.2f GB, DS4_STORE_LENT=1)\n",
+                             n_lent_prot, lent_vram.size(), prot_b / 1e9);
+        } else if (store_lent == 1) {
+            std::fprintf(stderr, "ds4: RAM store: persistent tail-borrowable lent experts' mirrors enabled "
+                                 "(DS4_STORE_LENT=1, preload off)\n");
         }
+        if (store_lent == 2)
+            std::fprintf(stderr, "ds4: RAM store: borrow-scoped lent experts' copies enabled "
+                                 "(DS4_STORE_LENT=2, 0.0 GB extra RAM)\n");
         if (store->pinned()) {
             ln_zc = true;
             std::fprintf(stderr, "ds4: RAM store: %.1f GB GPU-pinned across %zu size classes: streamed experts pulled in place\n",
@@ -13096,6 +13163,8 @@ struct Model::Impl {
                 lend_broken = true;
                 return false;
             }
+        } else if (store_lent != 0 && store && !tp0 && !x3) {
+            lent_take_store(0, b0);
         }
         for (Layer& l : L) {
             if (l.dev != 0 || l.mtp || l.n_main >= l.n_slots) continue;
@@ -15449,6 +15518,7 @@ struct Model::Impl {
                 continue;
             }
             const int old_slot = l.slot[(size_t) sw.out];
+            const int new_slot = l.spare_vram;
             const std::array<uint8_t*, 4> old_parts = l.hh[(size_t) sw.in];
             if (copy_mode) {   // (`out` takes the RAM place `in` leaves: through the spare, which `in`'s slot becomes)
                 const int s_in = l.ram[(size_t) sw.in];
@@ -15480,6 +15550,10 @@ struct Model::Impl {
                 l.spare_host = old_parts;
             }
             l.spare_vram = old_slot;
+            if (store_lent == 1 && store && store->covers(l.il) && !l.mtp && l.nm == 1 && l.n_main < l.n_slots) {
+                if (old_slot >= l.n_main) (void) store->set_protect(l.il, sw.out, false);
+                if (new_slot >= l.n_main) (void) store->set_protect(l.il, sw.in, true);
+            }
             for (int m = 0; m < l.nm; ++m) {   // (tick_flush: stream order, before the next window)
                 Layer& x = member(l, m);
                 std::vector<unsigned long long>& u = tick_upd[(size_t) x.dev];
@@ -25789,6 +25863,7 @@ struct Model::Impl {
     }
     // (DS4_LENT_RAM_GB) the copies' arena, at the load (or lazily on first borrow with DS4_LENT_RAM_LAZY=1)
     bool lent_ram_init(std::string& err, bool lazy_call = false) {
+        if (store_lent != 0 && store != nullptr) return true;
         if (lc_tried || lc_arena != nullptr) return true;
         if (!lazy_call && lent_ram_lazy()) {
             if (has_lent_borrow() && lent_ram_req_gb(ram_room()) > 0.0)
@@ -25951,6 +26026,169 @@ struct Model::Impl {
         }
         return true;
     }
+    // Zero-extra-RAM variant of lent_take() (DS4_STORE_LENT=1|2): protect tail-lent experts already in `store` and
+    // best-effort D2H-copy misses into `store` via up to 2 reused pinned `rf_stage` buffers (double-buffered in mode 2
+    // when >1 miss).  Failures never set lend_broken: unsaved experts restore from the model files in borrow_end().
+    void lent_take_store(int di, size_t b0) {
+        if (!store || store_lent == 0) return;
+        Dev& d = devs[(size_t) di];
+        const double t0 = now_ms();
+        struct Miss {
+            int layer, e, sl;
+            size_t bytes;
+        };
+        std::vector<Miss> miss;
+        size_t n_hit = 0, n_put = 0, n_skip = 0, put_bytes = 0;
+        for (const Layer& l : L) {
+            if (l.dev != di || !is_tail_lent_slot(l, l.n_main) || !store->covers(l.il)) continue;
+            const size_t off = (size_t) (l.xbase - d.tail), u = align256(unit(l));
+            int keep = 0;
+            while (l.n_main + keep < l.n_slots && off + (size_t) keep * l.xstep + u <= b0) ++keep;
+            const int pv = l.n_main + keep;
+            for (int e = 0; e < l.n_exp; ++e) {
+                const int sl = l.slot[(size_t) e];
+                if (sl < pv) continue;
+                if (store->set_protect(l.il, e, true)) {
+                    ++n_hit;
+                } else if (store->has(l.il, e)) {
+                    ++n_skip;   // already resident; class reached n_keep + 1 == nalloc guard
+                } else {
+                    miss.push_back({l.il, e, sl, l.blob});
+                }
+            }
+        }
+        if (!miss.empty()) {
+            if (rf_bytes == 0)
+                for (const Layer& l : L) rf_bytes = std::max(rf_bytes, l.blob);
+            if (cudaSetDevice(d.id) != cudaSuccess || cudaStreamSynchronize(d.st) != cudaSuccess) {
+                cudaGetLastError();
+                n_skip += miss.size();
+            } else {
+                const size_t want_buf = (store_lent == 2 && miss.size() > 1) ? 2 : 1;
+                while (rf_bytes > 0 && rf_stage.size() < want_buf) {
+                    uint8_t* p = nullptr;
+                    if (cudaHostAlloc((void**) &p, rf_bytes, cudaHostAllocPortable) != cudaSuccess) {
+                        cudaGetLastError();
+                        break;
+                    }
+                    host_alloc_add(p, rf_bytes);
+                    rf_stage.push_back(p);
+                }
+                const size_t nb = rf_bytes > 0 ? std::min<size_t>(rf_stage.size(), want_buf) : 0;
+                if (nb == 0) {
+                    n_skip += miss.size();
+                } else if (nb == 1) {
+                    for (size_t i = 0; i < miss.size(); ++i) {
+                        const Miss& m = miss[i];
+                        const Layer& l = L[(size_t) m.layer];
+                        if (m.bytes == 0 || m.bytes > rf_bytes) {
+                            ++n_skip;
+                            continue;
+                        }
+                        if (cudaMemcpyAsync(rf_stage[0], sat(l, l, m.sl, m.bytes), m.bytes, cudaMemcpyDeviceToHost,
+                                            d.st) != cudaSuccess ||
+                            cudaStreamSynchronize(d.st) != cudaSuccess) {
+                            cudaGetLastError();
+                            (void) cudaStreamSynchronize(d.st);
+                            cudaGetLastError();
+                            n_skip += miss.size() - i;
+                            break;
+                        }
+                        const uint8_t* src[3] = {rf_stage[0] + l.lay.trellis[0], rf_stage[0] + l.lay.trellis[1],
+                                                 rf_stage[0] + l.lay.trellis[2]};
+                        if (store->put(l.il, m.e, src, /*protect=*/true)) {
+                            ++n_put;
+                            put_bytes += m.bytes;
+                        } else {
+                            (void) store->set_protect(l.il, m.e, true);
+                            ++n_skip;
+                        }
+                    }
+                } else {
+                    cudaEvent_t ev[2] = {nullptr, nullptr};
+                    const bool have_ev = cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) == cudaSuccess &&
+                                         cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) == cudaSuccess;
+                    if (!have_ev) cudaGetLastError();
+                    int pend_b = -1;
+                    size_t pend_i = 0;
+                    bool pend_ev = false;
+                    size_t next_i = 0;
+                    bool err_hit = false;
+                    auto finish_pending = [&]() -> bool {
+                        if (pend_b < 0) return true;
+                        const int cur_b = pend_b;
+                        const size_t cur_i = pend_i;
+                        const bool use_ev = pend_ev;
+                        pend_b = -1;
+                        pend_ev = false;
+                        const cudaError_t se = use_ev ? cudaEventSynchronize(ev[cur_b]) : cudaStreamSynchronize(d.st);
+                        if (se != cudaSuccess) {
+                            cudaGetLastError();
+                            ++n_skip;
+                            return false;
+                        }
+                        const Miss& m = miss[cur_i];
+                        const Layer& l = L[(size_t) m.layer];
+                        uint8_t* buf = rf_stage[(size_t) cur_b];
+                        const uint8_t* src[3] = {buf + l.lay.trellis[0], buf + l.lay.trellis[1], buf + l.lay.trellis[2]};
+                        if (store->put(l.il, m.e, src, /*protect=*/true)) {
+                            ++n_put;
+                            put_bytes += m.bytes;
+                        } else {
+                            (void) store->set_protect(l.il, m.e, true);
+                            ++n_skip;
+                        }
+                        return true;
+                    };
+                    while (next_i < miss.size()) {
+                        const Miss& m = miss[next_i];
+                        if (m.bytes == 0 || m.bytes > rf_bytes) {
+                            ++n_skip;
+                            ++next_i;
+                            continue;
+                        }
+                        const int b = (pend_b == 0) ? 1 : 0;
+                        const Layer& l = L[(size_t) m.layer];
+                        if (cudaMemcpyAsync(rf_stage[(size_t) b], sat(l, l, m.sl, m.bytes), m.bytes,
+                                            cudaMemcpyDeviceToHost, d.st) != cudaSuccess) {
+                            cudaGetLastError();
+                            err_hit = true;
+                            break;
+                        }
+                        const bool rec_ok = have_ev && cudaEventRecord(ev[b], d.st) == cudaSuccess;
+                        if (have_ev && !rec_ok) cudaGetLastError();
+                        if (pend_b >= 0) {
+                            kick(d.st);
+                            if (!finish_pending()) {
+                                ++n_skip;
+                                ++next_i;
+                                err_hit = true;
+                                break;
+                            }
+                        }
+                        pend_b = b;
+                        pend_i = next_i;
+                        pend_ev = rec_ok;
+                        ++next_i;
+                    }
+                    while (pend_b >= 0) {
+                        if (!finish_pending()) err_hit = true;
+                    }
+                    if (err_hit) {
+                        if (next_i < miss.size()) n_skip += miss.size() - next_i;
+                        (void) cudaStreamSynchronize(d.st);
+                        cudaGetLastError();
+                    }
+                    for (int k = 0; k < 2; ++k)
+                        if (ev[k] != nullptr) (void) cudaEventDestroy(ev[k]);
+                }
+            }
+        }
+        if (o.verbose && (n_hit > 0 || n_put > 0 || n_skip > 0))
+            std::fprintf(stderr, "ds4: RAM store lent experts' borrow: CUDA%d %zu already held, %zu saved (%.2f GB), "
+                                 "%zu skipped in %.0f ms (DS4_STORE_LENT=%d)\n",
+                         d.id, n_hit, n_put, put_bytes / 1e9, n_skip, now_ms() - t0, store_lent);
+    }
     // a run of chunks of C rows borrows each lending device's room (Chunk::borrow): its buffers laid out at the end of
     // the tail region (zeroed, as their own room was), and of every layer the slots under them out of the run's VRAM
     // set (pv_n: their experts stream in as the CPU lane's do)
@@ -26097,6 +26335,8 @@ struct Model::Impl {
                 lend_broken = true;
                 err = std::string("the prompt path's room on CUDA") + std::to_string(d.id) + ": " + kLendBroken;
                 return false;
+            } else if (lc_arena == nullptr && store_lent != 0 && store && !c.tp_lend && !c.x3_lend) {
+                lent_take_store((int) di, b0);
             }
             if (ring_b > 0) {
                 c.ring = d.tail + b0;
@@ -26352,6 +26592,16 @@ struct Model::Impl {
                     if (l.slot[(size_t) e] >= l.pv_n) jobs.push_back({l.il, e});
             l.pv_n = l.n_slots;
         }
+        std::vector<Job> all_lent;
+        if (store_lent == 2 && store) all_lent = jobs;
+        struct UnprotectLent {
+            ExpertStore* s;
+            const std::vector<Job>* list;
+            ~UnprotectLent() {
+                if (s == nullptr || list == nullptr) return;
+                for (const Job& j : *list) (void) s->set_protect(j.layer, j.e, false);
+            }
+        } unprot_{store_lent == 2 ? store.get() : nullptr, &all_lent};
         if (jobs.empty()) {
             bool ok = true;
             for (Layer& l : L)   // (marks without a lent slot - none expected: each entry from its slot)
@@ -26489,11 +26739,13 @@ struct Model::Impl {
             }
         }
         // Restore any lent VRAM experts already held in RAM ExpertStore via fast PCIe DMA (zero SSD reads)
+        bool sto_bad = false;
         if (store && !jobs.empty()) {
             const double ts0 = now_ms();
             std::vector<Job> rest;
             std::vector<std::pair<Job, int>> pinned_jobs;
             std::vector<char> used(devs.size(), 0);
+            size_t sto_bytes = 0;
             for (const Job& j : jobs) {
                 Layer& l = L[(size_t) j.layer];
                 const int s_sto =
@@ -26514,6 +26766,7 @@ struct Model::Impl {
                     break;
                 }
                 used[(size_t) l.dev] = 1;
+                sto_bytes += l.blob;
                 pinned_jobs.push_back({j, s_sto});
             }
             for (size_t di = 0; di < devs.size(); ++di)
@@ -26526,6 +26779,38 @@ struct Model::Impl {
                                      "unknown; no further request runs\n");
                 return false;
             }
+            const double sto_dt = now_ms() - ts0;
+            static const bool sto_check = std::getenv("DS4_CHECK_LEND") != nullptr;
+            int sto_differ = 0;
+            if (sto_check && !pinned_jobs.empty()) {
+                std::vector<uint8_t> back, ref;
+                for (const auto& pj : pinned_jobs) {
+                    Layer& l = L[(size_t) pj.first.layer];
+                    const int e = pj.first.e;
+                    back.resize(l.blob);
+                    ref.resize(l.blob);
+                    const bool got = cudaSetDevice(devs[(size_t) l.dev].id) == cudaSuccess &&
+                                     cudaMemcpy(back.data(), sat(l, l, l.slot[(size_t) e], l.blob), l.blob,
+                                                cudaMemcpyDeviceToHost) == cudaSuccess;
+                    if (!got) broken = true;
+                    bool same = got && read_mx_file(l, e, ref.data());
+                    for (int r = 0; r < 3 && same; ++r)
+                        same = std::memcmp(back.data() + l.lay.trellis[r], ref.data() + l.lay.trellis[r],
+                                           mx_part_bytes(l, r)) == 0;
+                    if (!same) {
+                        ++sto_differ;
+                        sto_bad = true;
+                        std::fprintf(stderr, "ds4: DS4_CHECK_LEND MISMATCH: layer %d expert %d from RAM store differs "
+                                             "from model file - to the CPU lane\n", l.il, e);
+                        l.slot[(size_t) e] = -1;
+                        l.host[(size_t) e] = (uint8_t*) mx_mat(l, e, 0);
+                        --l.n_vram;
+                        if (!l.lend_mark.empty()) l.lend_mark[(size_t) e] = 0;
+                        if (!tab_entry(l, e)) broken = true;
+                        if (store_lent == 1) (void) store->set_protect(l.il, e, false);
+                    }
+                }
+            }
             for (const auto& pj : pinned_jobs) {
                 Layer& l = L[(size_t) pj.first.layer];
                 if (!l.lend_mark.empty() && l.lend_mark[(size_t) pj.first.e] != 0) {
@@ -26533,8 +26818,20 @@ struct Model::Impl {
                     if (!tab_entry(l, pj.first.e)) broken = true;
                 }
             }
-            st.lent_back += (int64_t) pinned_jobs.size();
-            st.lent_back_ms += now_ms() - ts0;
+            if (!pinned_jobs.empty()) {
+                lent_experts += (int64_t) pinned_jobs.size();
+                lent_ms += sto_dt;
+                st.lent_back += (int64_t) pinned_jobs.size();
+                st.lent_back_ms += sto_dt;
+                if (o.verbose || sto_check || sto_differ > 0)
+                    std::fprintf(stderr, "ds4: the prompt path's room handed back: %zu experts (%.2f GB) from RAM store "
+                                         "in %.0f ms; %zu others from the files%s\n",
+                                 pinned_jobs.size(), sto_bytes / 1e9, sto_dt, rest.size(),
+                                 sto_check ? (sto_differ == 0 ? "; each matches the model file"
+                                                              : ("; MISMATCH: " + std::to_string(sto_differ) +
+                                                                 " differ - to the CPU lane").c_str())
+                                           : "");
+            }
             jobs.swap(rest);
             if (jobs.empty()) {
                 for (Layer& l : L)
@@ -26547,7 +26844,7 @@ struct Model::Impl {
                     lend_broken = true;
                     return false;
                 }
-                return true;
+                return sto_differ == 0;
             }
         }
         std::sort(jobs.begin(), jobs.end(), [&](const Job& a, const Job& b) {
@@ -26658,6 +26955,7 @@ struct Model::Impl {
                 continue;
             }
             ++n_bad;   // (to the CPU lane: the file has it)
+            if (store_lent == 1 && store) (void) store->set_protect(l.il, e, false);
             l.slot[(size_t) e] = -1;
             l.host[(size_t) e] = (uint8_t*) mx_mat(l, e, 0);
             --l.n_vram;
@@ -26712,7 +27010,7 @@ struct Model::Impl {
                                  "device's state unknown; no further request runs\n");
             return false;
         }
-        return differ.load() == 0;
+        return !sto_bad && differ.load() == 0;
     }
 
     // after a prompt of n tokens on the prompt path (DS4_WARM_MIN, 512, or more): the experts its last rows picked

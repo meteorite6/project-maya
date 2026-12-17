@@ -1085,6 +1085,180 @@ void test_split_prob_and_victim_scan(const std::string& dir) {
     }
 }
 
+void test_reserve_and_protect(const Model& m, const std::string& dir) {
+    EXPECT(ExpertStore::slot_struct_bytes() <= 64);
+    const auto make_src = [&](int layer, int e, std::vector<uint8_t> (&buf)[3], const uint8_t* (&ptrs)[3]) {
+        const ExpertStore::Geo& g = m.geo[(size_t) layer];
+        for (int r = 0; r < 3; ++r) {
+            buf[r].resize((size_t) g.bytes[r]);
+            for (uint64_t i = 0; i < g.bytes[r]; ++i)
+                buf[r][(size_t) i] = byte_at(g.file[r], g.off[r] + (uint64_t) e * g.stride[r] + i);
+            ptrs[r] = buf[r].data();
+        }
+    };
+    const size_t sb = ExpertStore::slot_layout(m.geo);
+
+    {   // set_protect bounds, idempotency, n_keep + 1 < nalloc guard, duplicate put(..., true), LFU eviction, unprotect
+        Mk k;
+        k.slots = 4;
+        k.chunk = 4;
+        k.policy = ExpertStore::kLfu;
+        ExpertStore st;
+        EXPECT(make_store(m, k, st));
+        EXPECT(!st.set_protect(-1, 0, true) && !st.set_protect(99, 0, true));
+        EXPECT(!st.set_protect(0, -1, true) && !st.set_protect(0, kExp, true));
+        EXPECT(!st.set_protect(0, 0, true) && !st.set_protect(0, 0, false));
+        EXPECT(st.preload({{0, 0}, {0, 1}, {0, 2}, {0, 3}}, 0) == 4);
+        EXPECT(st.set_protect(0, 0, true) && st.set_protect(0, 0, true));   // idempotent
+        EXPECT(st.set_protect(0, 1, true) && st.set_protect(0, 2, true));   // 3 of 4 kept
+        EXPECT(!st.set_protect(0, 3, true));                                // leaves at least 1 evictable slot
+        std::vector<uint8_t> b0[3];
+        const uint8_t* p0[3];
+        make_src(0, 0, b0, p0);
+        EXPECT(!st.put(0, 0, p0, true));   // already present: must not double-increment n_keep
+        EXPECT(st.set_protect(0, 2, false));
+        EXPECT(st.set_protect(0, 3, true));   // confirms n_keep remained exact after duplicate put
+        st.note_heat(0, 2, 100.0f);           // hot but unprotected: must still yield before heat-0 kept slots
+        ask(st, m, 0, {4});
+        EXPECT(st.has(0, 0) && st.has(0, 1) && st.has(0, 3) && !st.has(0, 2) && st.has(0, 4));
+        ask(st, m, 0, {5});
+        EXPECT(st.has(0, 0) && st.has(0, 1) && st.has(0, 3) && !st.has(0, 4) && st.has(0, 5));
+        EXPECT(st.set_protect(0, 0, false));   // unprotect restores evictability
+        st.note_heat(0, 5, 100.0f);
+        ask(st, m, 0, {6});
+        EXPECT(!st.has(0, 0) && st.has(0, 1) && st.has(0, 3) && st.has(0, 5) && st.has(0, 6));
+        EXPECT(st.set_protect(0, 5, false));
+        EXPECT(st.put(0, 0, p0, true));   // re-insert protected (n_keep 2 -> 3); evicts heat-0 (0, 6)
+        EXPECT(st.has(0, 0) && !st.set_protect(0, 5, true));
+        st.note_heat(0, 5, 50.0f);
+        ask(st, m, 0, {7});
+        EXPECT(st.has(0, 0) && st.has(0, 1) && st.has(0, 3) && st.has(0, 7));
+    }
+
+    {   // S3-FIFO probation: set_protect promotes and protects from probation eviction
+        ExpertStore::Cfg c;
+        c.budget = 4 * sb;
+        c.chunk_slots = 4;
+        c.policy = ExpertStore::kLfu;
+        c.prob_frac = 0.5f;
+        c.readers = 2;
+        ExpertStore st;
+        std::string err;
+        EXPECT(st.init(c, m.geo, m.plain, err));
+        ask(st, m, 0, {0});
+        EXPECT(st.set_protect(0, 0, true));
+        for (int e = 1; e < 7; ++e) ask(st, m, 0, {e});
+        EXPECT(st.has(0, 0));
+    }
+
+    {   // shrink() still reclaims a chunk containing only protected (keep=true, pin=0) slots and keeps n_keep exact
+        const uint64_t G = 1ull << 30;
+        std::atomic<uint64_t> avail{100 * G};
+        Mk k;
+        k.slots = 4;
+        k.chunk = 2;
+        k.avail = [&] { return avail.load(); };
+        ExpertStore st;
+        EXPECT(make_store(m, k, st));
+        EXPECT(st.preload({{0, 0}, {0, 1}, {0, 2}, {0, 3}}, 0) == 4);
+        EXPECT(st.set_protect(0, 2, true) && st.set_protect(0, 3, true));   // both in tail chunk 1
+        const int p0 = st.acquire(0, 0);                                    // pin chunk 0 so only chunk 1 shrinks
+        EXPECT(p0 >= 0);
+        avail = 3 * G;   // below 4 GB floor
+        EXPECT(st.watch() == 1 && st.slots_now() == 2 && st.has(0, 0) && !st.has(0, 2) && !st.has(0, 3));
+        if (p0 >= 0) st.unpin(p0);
+        avail = 100 * G;
+        EXPECT(st.watch() == 0);   // restore grow_ok_
+        EXPECT(st.preload({{0, 2}, {0, 3}}, 0) == 2 && st.slots_now() == 4);
+        EXPECT(st.set_protect(0, 0, true) && st.set_protect(0, 1, true) && st.set_protect(0, 2, true));
+        EXPECT(!st.set_protect(0, 3, true));   // confirms shrink() decremented n_keep for dropped (0,2)/(0,3)
+    }
+
+    {   // Cfg::layer_reserve across 2 size classes (weighted, unweighted, and over-budget clamp)
+        constexpr uint64_t kSmall[3] = {5001, 5001, 4001};
+        constexpr uint64_t kLarge[3] = {37001, 37001, 29001};
+        Model hm;
+        hm.geo.resize(2);
+        uint64_t sz = 513;
+        for (int l = 0; l < 2; ++l) {
+            const uint64_t* kb = l == 0 ? kSmall : kLarge;
+            ExpertStore::Geo& g = hm.geo[(size_t) l];
+            g.n_exp = kExp;
+            for (int r = 0; r < 3; ++r) {
+                g.file[r] = 0;
+                g.off[r] = sz;
+                g.stride[r] = kb[r];
+                g.bytes[r] = kb[r];
+                sz += kExp * kb[r];
+            }
+        }
+        const std::string tag = std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::string p = dir + "/ds4_store_test_rsv." + tag + ".bin";
+        std::FILE* o = std::fopen(p.c_str(), "wb");
+        EXPECT(o != nullptr);
+        if (o == nullptr) return;
+        std::vector<uint8_t> buf((size_t) sz);
+        for (uint64_t i = 0; i < sz; ++i) buf[(size_t) i] = byte_at(0, i);
+        EXPECT(std::fwrite(buf.data(), 1, buf.size(), o) == buf.size());
+        std::fclose(o);
+        hm.paths.push_back(p);
+        hm.files.buf.push_back(os::open_par(p));
+        hm.files.direct.push_back(os::kBadFd);
+        hm.files.paths.push_back(p);
+
+        const size_t sb_small = ExpertStore::layer_slot_bytes(hm.geo[0]);
+        const size_t sb_large = ExpertStore::layer_slot_bytes(hm.geo[1]);
+        std::vector<std::pair<int, int>> l0_all, l1_all;
+        for (int e = 0; e < kExp; ++e) {
+            l0_all.push_back({0, e});
+            l1_all.push_back({1, e});
+        }
+        const size_t bud = 3 * sb_large + 2 * sb_small;
+
+        // Weighted: small class dominates hits/byte, yet layer_reserve={0, 3} pins 3 large slots before greedy.
+        {
+            ExpertStore::Cfg c;
+            c.budget = bud;
+            c.chunk_slots = 1;
+            c.readers = 2;
+            c.layer_reserve = {0, 3};
+            c.expert_weight = {std::vector<float>((size_t) kExp, 100.0f),
+                               std::vector<float>((size_t) kExp, 0.001f)};
+            ExpertStore st;
+            std::string err;
+            EXPECT(st.init(c, hm.geo, hm.files, err));
+            EXPECT(st.budget_bytes() <= c.budget);
+            EXPECT(st.preload(l1_all, 0) == 3);
+            EXPECT(st.preload(l0_all, 0) == 2);
+        }
+        // Unweighted: honors layer_reserve={0, 3} within budget.
+        {
+            ExpertStore::Cfg c;
+            c.budget = bud;
+            c.chunk_slots = 1;
+            c.readers = 2;
+            c.layer_reserve = {0, 3};
+            ExpertStore st;
+            std::string err;
+            EXPECT(st.init(c, hm.geo, hm.files, err));
+            EXPECT(st.budget_bytes() <= c.budget);
+            EXPECT(st.preload(l1_all, 0) >= 3);
+        }
+        // Over-budget clamp: sum of requested reserves exceeds budget.
+        {
+            ExpertStore::Cfg c;
+            c.budget = 2 * sb_large;
+            c.chunk_slots = 1;
+            c.readers = 2;
+            c.layer_reserve = {4, 6};
+            ExpertStore st;
+            std::string err;
+            EXPECT(st.init(c, hm.geo, hm.files, err));
+            EXPECT(st.budget_bytes() <= c.budget);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1117,6 +1291,7 @@ int main(int argc, char** argv) {
     test_acquire_spec_and_touch(m);
     test_warm_queue_and_cancel(m);
     test_split_prob_and_victim_scan(dir);
+    test_reserve_and_protect(m, dir);
     if (failures == 0) std::fprintf(stderr, "ds4_store_test: ALL OK\n");
     else std::fprintf(stderr, "ds4_store_test: %d FAILED\n", failures);
     return failures == 0 ? 0 : 1;
