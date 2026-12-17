@@ -21532,8 +21532,230 @@ struct Model::Impl {
         (void) l;
         return env_a;
     }
+    static bool lane_conc_cal_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_LANE_CONC_CAL");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    // Pure in-memory concurrent CPU || PCIe shared-DDR5 startup calibration (~20 ms/class, 0 file I/O; runs even when
+    // DS4_LANE_CAL=none, which only suppresses lane-times.txt reads/writes).  Streams B <= pcie::kSlots pre-ready
+    // pinned experts on D.cs while driving cpu_experts() on pools[0] (no extra spinning sync thread, no ln_pool wakeup,
+    // and touch_policy=false so ExpertStore policy/counters stay untouched).
+    bool lane_conc_cal(const Layer& l, int di, const pcie::Costs& k_solo,
+                       double& out_c_conc, double& out_p_conc, double& out_c_solo) {
+        if (!lane_conc_cal_on() || !ln_force.empty() || lane_par_layer(l) || !k_solo.ok()) return false;
+        const LaneDev& D = ln_dev[(size_t) di];
+        if (!ln_zc || D.integrated || D.direct || D.vram == nullptr || D.host_dev == nullptr ||
+            D.cs == nullptr || D.cflag == nullptr || D.plan2 == nullptr || ln_cal_pull == nullptr ||
+            D.slots < 2 || D.blocks < 1 || l.blob == 0)
+            return false;
+        const int B = std::min(D.slots, pcie::kSlots);
+        const int nc_b = B >= 8 ? 2 : 1;
+        struct CalItem {
+            int e = -1;
+            const uint8_t* host[3] = {};
+            uint64_t dev[3] = {};
+        };
+        std::vector<CalItem> items;
+        std::vector<int> sto_pins;
+        constexpr size_t kMaxCal = 64;
+        items.reserve(kMaxCal);
+        const bool use_sto =
+            store && store->pinned() && store->covers(l.il) && !ln_no_done.load(std::memory_order_acquire);
+        bool gpu_synced = true;
+        struct PinGuard {
+            Impl* self;
+            std::vector<int>& pins;
+            bool& synced;
+            ~PinGuard() {
+                if (!self->store || pins.empty()) return;
+                if (synced) {
+                    for (int s_id : pins) self->store->unpin(s_id);
+                } else {
+                    self->ln_no_done.store(true, std::memory_order_release);
+                    std::lock_guard<std::mutex> lk(self->ln_def_mu);
+                    self->ln_def_sto.insert(self->ln_def_sto.end(), pins.begin(), pins.end());
+                }
+            }
+        } pin_guard{this, sto_pins, gpu_synced};
+
+        for (int e = 0; e < l.n_exp && items.size() < kMaxCal; ++e) {
+            if (l.slot[(size_t) e] >= 0) continue;   // strictly off-VRAM experts (excludes VRAM & lent-tail mirrors)
+            if (NH == 1 && zc_ok(l, e) && !l.ram.empty() && l.ram[(size_t) e] >= 0) {
+                const int sl = l.ram[(size_t) e];
+                CalItem it;
+                it.e = e;
+                bool ok_it = true;
+                for (int r = 0; r < 3; ++r) {
+                    it.host[r] = ram_part[(size_t) sl][0] + cp_lay[(size_t) l.il][(size_t) r];
+                    it.dev[r] = (uint64_t) (uintptr_t) zc_mat(l, e, r);
+                    ok_it = ok_it && it.host[r] != nullptr && it.dev[r] != 0ull;
+                }
+                if (ok_it) items.push_back(it);
+            } else if (use_sto && store_reads(l, e)) {
+                const int ss = store->acquire(l.il, e, /*touch_policy=*/false, /*pinned_only=*/true);
+                if (ss < 0) continue;
+                CalItem it;
+                it.e = e;
+                bool ok_it = true;
+                for (int r = 0; r < 3; ++r) {
+                    it.host[r] = store->mat_of(ss, r);
+                    it.dev[r] = store->dev_mat_of(ss, r);
+                    ok_it = ok_it && it.host[r] != nullptr && it.dev[r] != 0ull;
+                }
+                if (ok_it) {
+                    sto_pins.push_back(ss);
+                    items.push_back(it);
+                } else {
+                    store->unpin(ss);
+                }
+            }
+        }
+        if (items.size() < 4 || (uint64_t) items.size() * (uint64_t) l.blob < (48ull << 20)) return false;
+        const size_t n_gpu = items.size() >= 8 ? std::min<size_t>(16, items.size() / 2) : items.size() / 2;
+        const size_t n_cpu = items.size() - n_gpu;
+        const CalItem* gpu_it = items.data();
+        const CalItem* cpu_it = items.data() + n_gpu;
+
+        std::vector<float> x((size_t) g.dim);
+        for (int i = 0; i < g.dim; ++i)
+            x[(size_t) i] = 0.02f * std::sin(0.37f * (float) i) + ((i % 97) == 0 ? 0.3f : 0.0f);
+        std::vector<Ent> ents((size_t) nc_b);
+        size_t crot = 0;
+        auto fill_ents = [&] {
+            for (int i = 0; i < nc_b; ++i) {
+                const CalItem& ci = cpu_it[crot++ % n_cpu];
+                Ent& en = ents[(size_t) i];
+                en.e = ci.e;
+                en.n = 1;
+                en.slot0 = i;
+                en.tok[0] = 0;
+                for (int r = 0; r < 3; ++r) en.src[r] = ci.host[r];
+            }
+        };
+        auto median_of = [](std::vector<double>& v) -> double {
+            const size_t mid = v.size() / 2;
+            std::nth_element(v.begin(), v.begin() + (std::ptrdiff_t) mid, v.end());
+            return v[mid];
+        };
+
+        // Step A: DDR5-clean solo CPU baseline across disjoint cpu_it (avoids 8-expert L3 DRRIP inflation).
+        std::vector<double> cs_samples;
+        cs_samples.reserve(4);
+        for (int r = 0; r < 4; ++r) {
+            fill_ents();
+            const double ct0 = now_ms();
+            cpu_experts(l, x.data(), ents, (size_t) g.dim);
+            const double cs = (now_ms() - ct0 - k_solo.oc) / (double) nc_b;
+            if (cs > 0.0) cs_samples.push_back(cs);
+        }
+        const double c_solo = cs_samples.size() >= 3 ? median_of(cs_samples) : k_solo.c;
+
+        // Step B: concurrent CPU || PCIe shots (~2.9-4.0 ms each for B=16).
+        if (cudaSetDevice(devs[(size_t) di].id) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        const pcie::Mats mats = lane_mats(l);
+        pcie::Pull* P = ln_cal_pull;
+        volatile const pcie::Pull* vp = (volatile const pcie::Pull*) P;
+        const unsigned pre_mask = (1u << B) - 1u;   // 2 <= B <= pcie::kSlots == 16
+        std::vector<double> c_samples, p_samples;
+        c_samples.reserve(48);
+        p_samples.reserve(6);
+        size_t grot = 0;
+        const double t_cal0 = now_ms();
+        constexpr int kMaxShots = 6;   // shot 0: warmup, shots 1..5: measured
+        for (int shot = 0; shot < kMaxShots; ++shot) {
+            const bool warmup = (shot == 0);
+            if (!warmup && shot > 1) {
+                const double el = now_ms() - t_cal0;
+                if (el >= 24.0 || (el >= 16.0 && p_samples.size() >= 3 && c_samples.size() >= 12)) break;
+            }
+            if (++ln_cal_seq == 0u) ++ln_cal_seq;
+            const unsigned seq = ln_cal_seq;
+            P->pad[0] = pre_mask;
+            P->pad[1] = 0u;
+            P->t_beg = 0ull;
+            P->t_end = 0ull;
+            for (int i = 0; i < pcie::kSlots; ++i) {
+                P->dst[i] = 0ull;
+                P->bad[i] = 0u;
+                if (i < B) {
+                    const CalItem& gi = gpu_it[grot++ % n_gpu];
+                    P->src[i] = (unsigned long long) (D.host_dev + (size_t) i * D.hstride);
+                    for (int r = 0; r < 3; ++r) {
+                        P->mat[i][r] = (unsigned long long) gi.dev[r];
+                        P->ready[i][r] = seq;
+                    }
+                } else {
+                    P->src[i] = 0ull;
+                    for (int r = 0; r < 3; ++r) P->mat[i][r] = 0ull;
+                }
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+            *(volatile unsigned*) &P->seq = seq;
+
+            gpu_synced = false;
+            pcie::stream_fetch_win(P, seq, D.cflag, D.vram, D.stride, mats, /*copy=*/true,
+                                   D.plan2, /*T=*/0, D.blocks, D.cs, nullptr);
+            if (cudaGetLastError() != cudaSuccess) {
+                gpu_synced = cudaStreamQuery(D.cs) == cudaSuccess;
+                return false;
+            }
+            (void) cudaStreamQuery(D.cs);   // flush WDDM queue without stalling CPU threads
+
+            const double shot_t0 = now_ms();
+            bool hit_watchdog = false;
+            int n_cpu_calls = 0;
+            while (vp->done != seq) {
+                if (now_ms() - shot_t0 > 200.0) { hit_watchdog = true; break; }
+                fill_ents();
+                const bool before_ok = vp->t_beg != 0ull;
+                const double ct0 = now_ms();
+                cpu_experts(l, x.data(), ents, (size_t) g.dim);
+                const double ct1 = now_ms();
+                const bool after_ok = vp->done != seq;
+                ++n_cpu_calls;
+                if (!warmup && before_ok && after_ok) {
+                    const double cp = (ct1 - ct0 - k_solo.oc) / (double) nc_b;
+                    if (cp > 0.0) c_samples.push_back(cp);
+                }
+            }
+            if (hit_watchdog) {
+                gpu_synced = cudaStreamQuery(D.cs) == cudaSuccess;
+                (void) cudaGetLastError();
+                return false;
+            }
+            if (cudaStreamSynchronize(D.cs) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            gpu_synced = true;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const unsigned long long tb = vp->t_beg, te = vp->t_end;
+            if (!warmup && te > tb && n_cpu_calls >= 2) {
+                const double dt_gpu = (double) (te - tb) / 1e6;
+                const double pp = (dt_gpu > k_solo.op ? dt_gpu - k_solo.op : dt_gpu) / (double) B;
+                if (pp > 0.0) p_samples.push_back(pp);
+            }
+        }
+        if (c_samples.size() < 4 || p_samples.size() < 2) return false;
+        const double c_conc = median_of(c_samples);
+        const double p_conc = median_of(p_samples);
+        const double c_ref = std::max(k_solo.c, c_solo);
+        if (!std::isfinite(c_conc) || !std::isfinite(p_conc) || c_conc <= 0.0 || p_conc <= 0.0 ||
+            p_conc < 0.8 * k_solo.p || p_conc > 4.0 * k_solo.p || c_conc > 4.0 * c_ref)
+            return false;
+        out_c_conc = c_conc;
+        out_p_conc = p_conc;
+        out_c_solo = c_solo;
+        return true;
+    }
     bool lane_time(LaneCls& C, const std::vector<int>& ex, const std::vector<int>& ex_st, const LaneGpu& b,
-                   const pcie::Costs* cpu, bool check_gen2, bool& dev_link_slow) {
+                   const pcie::Costs* cpu, bool check_gen2, bool& dev_link_slow, bool allow_conc = false) {
         const Layer& l = L[(size_t) C.il];
         size_t rot = 0;
         pcie::Costs k;
@@ -21588,6 +21810,8 @@ struct Model::Impl {
             }
             if ((double) l.blob / (std::max(k.p, 1e-6) * 1e6) < 12.0) dev_link_slow = true;
         }
+        double c_conc = 0.0, p_conc = 0.0, c_solo_cal = 0.0;
+        const bool have_conc = allow_conc && lane_conc_cal(l, C.dev, k, c_conc, p_conc, c_solo_cal);
         const int ng = std::min({ln_dev[(size_t) C.dev].slots, (int) ex_st.size(), l.mtp ? l.k_exp : kPicks});
         if (lane_stream_ms(l, C.dev, ex_st, ng, 1, rot, b) < 0) return false;   // (every slot the timing reads: an expert)
         const double g0 = lane_gpu_ms(l, C.dev, b, 0), gn = lane_gpu_ms(l, C.dev, b, ng);
@@ -21606,6 +21830,12 @@ struct Model::Impl {
         }
         k.disk_alpha = lane_disk_alpha(l);
         C.start = C.cost = k;
+        if (have_conc) {
+            C.cost.c_solo = c_solo_cal;
+            C.cost.p_solo = k.p;
+            C.cost.c = c_conc;
+            C.cost.p = p_conc;
+        }
         return true;
     }
 
@@ -21793,8 +22023,12 @@ struct Model::Impl {
                     if (have) {
                         k.disk_alpha = lane_disk_alpha(l);
                         C.start = C.cost = k;
-                        if (dc > 0) C.cost.c = dc;
-                        if (dp > 0) C.cost.p = dp;
+                        if (dc > 0 || dp > 0) {
+                            C.cost.c_solo = k.c;
+                            C.cost.p_solo = k.p;
+                            if (dc > 0) C.cost.c = dc;
+                            if (dp > 0) C.cost.p = dp;
+                        }
                         C.ab[0].verdict = std::max(-1, std::min(1, v0));
                         C.ab[1].verdict = std::max(-1, std::min(1, v1));
                         D.mode_set = true;
@@ -21810,7 +22044,7 @@ struct Model::Impl {
                 const bool chk_g2 = !D.integrated && ln_zc && ex_st_pinned;
                 bool slow_g2 = (size_t) C.dev < dev_link_slow.size() && dev_link_slow[(size_t) C.dev] != 0;
                 if (D.mode_set) {   // (the GPU's mode: its first class's)
-                    ok = lane_time(C, ex, ex_st, b, cpu, chk_g2 && !D.direct, slow_g2);
+                    ok = lane_time(C, ex, ex_st, b, cpu, chk_g2 && !D.direct, slow_g2, chk_g2 && !D.direct);
                 } else if (D.integrated && D.host_dev != nullptr && (dv == nullptr || std::atoi(dv) != 0)) {
                     // an integrated GPU: the kernels reading the pinned slots in place, or a copy in its memory -
                     // whichever plans the faster split of k_exp picks (DS4_STREAM_DIRECT=1: in place alone)
@@ -21831,7 +22065,7 @@ struct Model::Impl {
                     ok = okd || okv;
                 } else {
                     D.direct = false;
-                    ok = lane_time(C, ex, ex_st, b, cpu, chk_g2, slow_g2);
+                    ok = lane_time(C, ex, ex_st, b, cpu, chk_g2, slow_g2, chk_g2);
                 }
                 if (slow_g2 && (size_t) C.dev < dev_link_slow.size()) dev_link_slow[(size_t) C.dev] = 1;
                 if (ok) {
@@ -21860,15 +22094,19 @@ struct Model::Impl {
             }
             if (!C.cost.ok()) continue;
             const char* vw[3] = {"slower: off", "being measured", "faster"};   // (decode's check, lane_ab)
+            char cinfo[96] = "";
+            if (C.cost.p_solo > 0.0)
+                std::snprintf(cinfo, sizeof cinfo, " [conc: solo %.3f/%.3f, gp=%.3f]",
+                              C.cost.c_solo, C.cost.p_solo, std::max(0.0, C.cost.p - C.cost.p_solo));
             char line[640];
             std::snprintf(line, sizeof line,
                           "ds4: PCIe lane: CUDA%d %s: an expert %.3f ms on the CPU lane (+%.3f a call), %.3f streamed "
                           "(+%.3f a request%s), %.3f on the GPU, %.2f from the disk -> of 0..%d picks in RAM it streams %s "
-                          "(decode's check of streaming - picks all in RAM: %s, some from the disk: %s)\n",
+                          "(decode's check of streaming - picks all in RAM: %s, some from the disk: %s)%s\n",
                           d.id, C.fmt.c_str(), C.cost.c, C.cost.oc, C.cost.p, C.cost.op, D.direct ? ", read in place" : "",
                           C.cost.g, C.cost.disk, l.k_exp, pcie::table(C.cost, D.slots, l.k_exp).c_str(),
                           vw[C.ab[0].verdict + 1],
-                          C.cold ? vw[C.ab[1].verdict + 1] : "none can be, every expert in VRAM or RAM");
+                          C.cold ? vw[C.ab[1].verdict + 1] : "none can be, every expert in VRAM or RAM", cinfo);
             report += line;
         }
         // the layers that stream; the GPUs none of whose layers do give their slots back (and the times file says so).

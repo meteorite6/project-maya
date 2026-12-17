@@ -23,6 +23,7 @@ namespace maya::ds4::pcie {
 struct Costs {
     double c = 0, oc = 0, p = 0, op = 0, g = 0, disk = 0;
     double disk_alpha = 1.0;   // marginal cost per extra concurrent cold SSD read (1.0: serial; < 1.0: overlapped readers)
+    double c_solo = 0, p_solo = 0;   // unloaded DDR5 per-expert times (ms) when c/p hold concurrent calibrated values (0: unset)
     bool ok() const { return c > 0 && p > 0; }
 };
 
