@@ -1165,6 +1165,9 @@ struct Layer {
     std::vector<int> cpu_hits;                  // CPU-lane experts used since the cache last looked
     bool swap_pending = false;
     int sw_in = -1;                             // the expert a pending swap brings in (the recent slots leave it be)
+    int sp_land = -1;                           // (DS4_LAND_SPARE) streamed expert landing in spare_vram this window (-1: none)
+    unsigned sp_lseq = 0u;                      // its pull's seq, and its slot index in the pull
+    int sp_lq = 0;
     unsigned long long* tab_pin = nullptr;      // pinned: the table entries a swap writes
     // the recent slots (DS4_RECENT): rc_n VRAM slots from rc_base, each a copy of a CPU-lane expert the layer used
     // lately - its RAM parts stay where they are, so one goes out by its table entry alone; least recently used out
@@ -2117,6 +2120,7 @@ struct Model::Impl {
         int ram = -1;   // (copy_mode, `in` held in RAM) the spare slot `out` is copied into from VRAM
         bool ready = true;   // failed GGUF copies are retired without publishing the spare
         unsigned win = 0;   // (win_now at the tick that queued it)
+        bool put_only = false;   // (DS4_LAND_SPARE) D2H-copy evicted `out` from spare_vram into store, no H2D/switch
     };
     static constexpr int kMaxSwaps = 8;
     // the swap rule: a CPU-lane expert in when its heat passes the coldest VRAM one's x margin + bonus; heat x decay
@@ -2149,6 +2153,12 @@ struct Model::Impl {
     // DS4_STREAM_SLOTS: a window's streamed experts at most (pcie::kSlots, 16) - more than the device pulls while
     // the CPU lane computes the rest only queue on it
     bool ln_land = false;   // DS4_LAND (default: ln_one)
+    // DS4_LAND_SPARE=1 (opt-in, default 0): when a layer has no recent slots (rc_n == 0), redirect the hottest
+    // demand-streamed swap-worthy expert straight into the unmapped spare_vram slot (WiSP), avoiding a second H2D.
+    const bool ln_land_spare = [] {
+        const char* v = std::getenv("DS4_LAND_SPARE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
     int ln_win_max = std::getenv("DS4_STREAM_SLOTS") != nullptr
                          ? std::max(0, std::min(pcie::kSlots, std::atoi(std::getenv("DS4_STREAM_SLOTS"))))
                          : pcie::kSlots;
@@ -2478,6 +2488,7 @@ struct Model::Impl {
     std::vector<int> tab_next;         // [device]: the input taken next
     std::atomic<unsigned> rc_clock{1};
     int64_t rc_fills_done = 0, rc_fills_started = 0, rc_ticks = 0, rc_lands = 0;
+    int64_t sp_lands = 0, sp_land_puts = 0;
     std::atomic<int> rc_pending{0};   // the fills queued and not yet done (rc_drain waits for none)
     double rc_tick_ms = 0;
     std::mutex sw_mu;
@@ -2906,6 +2917,11 @@ struct Model::Impl {
         ram_cv.notify_all();
         for (std::thread& t : cache_ths)
             if (t.joinable()) t.join();
+        if (ln_land_spare && o.expert_cache)
+            std::fprintf(stderr, "ds4: spare-VRAM landings (DS4_LAND_SPARE=1): %lld landed (%lld put_only D2H) of "
+                                 "%lld total swaps (%.1f%%)\n",
+                         (long long) sp_lands, (long long) sp_land_puts, (long long) st.swaps,
+                         st.swaps > 0 ? 100.0 * (double) sp_lands / (double) st.swaps : 0.0);
         if (ram_th.joinable()) ram_th.join();
         // Stop chunk I/O and RAM-copy workers before freeing ram_chunks or destroying store.
         for (auto& c : chunks) {
@@ -13231,6 +13247,7 @@ struct Model::Impl {
         const bool rc = rc_in_tail();   // (recent slots: under the room too - as borrow_begin)
         if (x3 || rc) copy_flush.store(true, std::memory_order_release);
         cache_drain();
+        for (Layer& l : L) l.sp_land = -1;
         if (ln_one || ln_land || x3 || rc) rc_drain(x3 || rc);
         const size_t b0 = (d.tail_bytes - need) & ~(size_t) 255;
         cudaSetDevice(d.id);
@@ -14761,7 +14778,25 @@ struct Model::Impl {
             }
             Layer& l = L[(size_t) sw.layer];
             if (l.lay.fmt == gg::kFmtMXFP4) {   // in: from the file; out: nothing to keep (the file has it)
-                sw.ready = swap_in_mx(l, sw, B);
+                if (sw.put_only) {
+                    // WiSP already landed and activated the new expert; l.spare_vram still holds evicted `sw.out`.
+                    if (!quit.load() && store_put && store && store->covers(l.il) && l.nm == 1 && l.spare_vram >= 0 &&
+                        l.blob > 0 && sw.out >= 0 && sw.out < l.n_exp && !store->has(l.il, sw.out)) {
+                        cudaStream_t cs = B.st[(size_t) l.dev];
+                        const bool got =
+                            cudaSetDevice(devs[(size_t) l.dev].id) == cudaSuccess &&
+                            cudaMemcpyAsync(B.b, sat(l, l, l.spare_vram, l.blob), l.blob, cudaMemcpyDeviceToHost,
+                                            cs) == cudaSuccess &&
+                            cudaStreamSynchronize(cs) == cudaSuccess;
+                        const uint8_t* src[3] = {B.b + l.lay.trellis[0], B.b + l.lay.trellis[1],
+                                                 B.b + l.lay.trellis[2]};
+                        if (got) (void) store->put(l.il, sw.out, src);
+                        else (void) cudaGetLastError();
+                    }
+                    sw.ready = true;
+                } else {
+                    sw.ready = swap_in_mx(l, sw, B);
+                }
                 std::lock_guard<std::mutex> lk(sw_mu);
                 sw_ready.push_back(sw);
                 continue;
@@ -15474,9 +15509,106 @@ struct Model::Impl {
         for (auto& u : tick_upd) u.clear();
         tick_jobs.clear();
     }
+    // (DS4_LAND_SPARE) commit any zero-copy spare-VRAM landing whose stream_fetch finished cleanly this window,
+    // immediately before swap_tick(T) decays l.heat and cache_queue() inspects l.cpu_hits.  Runs on the main thread
+    // after cudaStreamSynchronize(d.st); table updates are flushed by the enclosing tick_flush().
+    void spare_land_tick() {
+        if (!ln_land_spare || !o.expert_cache || cache_ths.empty() || copy_mode || ln_pull == nullptr) return;
+        const bool hold = lent || lend_held.load(std::memory_order_acquire);
+        bool queued_put = false;
+        for (Layer& l : L) {
+            if (l.sp_land < 0) continue;
+            const int e = l.sp_land;
+            const unsigned lseq = l.sp_lseq;
+            const int lq = l.sp_lq;
+            l.sp_land = -1;
+            if (hold || l.mtp || l.nm != 1 || l.dev != head_dev || l.lay.fmt != gg::kFmtMXFP4 || !l.ram.empty() ||
+                l.rc_n != 0 || l.swap_pending || l.spare_vram < 0 || l.spare_vram >= l.pv_n || e < 0 || e >= l.n_exp ||
+                (size_t) e >= l.slot.size() || l.slot[(size_t) e] >= 0 || e == l.sw_in || lq < 0 ||
+                lq >= pcie::kSlots || (int) l.heat.size() < l.n_exp || helper_owned(l, e) ||
+                (l.hr_n > 0 && hr_filling(l, e)) || l.dev < 0 || (size_t) l.dev >= devs.size())
+                continue;
+            const unsigned long long sp_addr = (unsigned long long) sat(l, l, l.spare_vram, unit(l));
+            const pcie::Pull* P = ln_pull + lseq % kRing;
+            if (*(volatile const unsigned*) &P->done != lseq) continue;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (P->bad[lq] != 0u || P->src[lq] == 0ull || ((P->pad[1] >> lq) & 1u) != 0u || P->dst[lq] != sp_addr)
+                continue;
+            int cold = -1;
+            for (int x = 0; x < l.n_exp; ++x)
+                if (l.slot[(size_t) x] >= 0 && (cold < 0 || l.heat[(size_t) x] < l.heat[(size_t) cold])) cold = x;
+            if (cold < 0 || !(l.heat[(size_t) e] > l.heat[(size_t) cold] * c_margin + c_bonus)) continue;
+            const bool need_put = store_put && store && store->covers(l.il) && !store->has(l.il, cold);
+            if (need_put && sw_inflight >= c_inflight) continue;
+            if (check_swaps) {   // DS4_CHECK_SWAPS: verify landed bytes against the model file before publishing
+                std::vector<uint8_t> want(l.blob), dev(l.blob);
+                bool ok = read_mx_file(l, e, want.data()) &&
+                          cudaSetDevice(devs[(size_t) l.dev].id) == cudaSuccess &&
+                          cudaMemcpy(dev.data(), (const void*) sp_addr, l.blob, cudaMemcpyDeviceToHost) == cudaSuccess;
+                for (int r = 0; r < 3 && ok; ++r)
+                    ok = std::memcmp(dev.data() + l.lay.trellis[r], want.data() + l.lay.trellis[r],
+                                     mx_part_bytes(l, r)) == 0;
+                std::fprintf(stderr, "ds4 spare landing: layer %d expert %d in slot %d: %s\n", l.il, e, l.spare_vram,
+                             ok ? "matches the model file" : "MISMATCH");
+                if (!ok) {
+                    (void) cudaGetLastError();
+                    continue;
+                }
+            }
+            const int new_slot = l.spare_vram;
+            const int old_slot = l.slot[(size_t) cold];
+            l.slot[(size_t) e] = new_slot;
+            set_vm(l, e, new_slot);
+            l.hh[(size_t) e] = {nullptr, nullptr, nullptr, nullptr};
+            l.host[(size_t) e] = nullptr;
+            l.slot[(size_t) cold] = -1;
+            l.host[(size_t) cold] = (uint8_t*) mx_mat(l, cold, 0);
+            l.spare_vram = old_slot;
+            std::vector<unsigned long long>& u = tick_upd[(size_t) l.dev];
+            u.push_back((unsigned long long) (l.vram_tab + e));
+            u.push_back(sp_addr);
+            u.push_back((unsigned long long) (l.vram_tab + cold));
+            u.push_back(0ull);
+            if (rh_follows(l, e)) {
+                u.push_back((unsigned long long) (l.rh_tab + e));
+                u.push_back(sp_addr);
+            }
+            if (rh_follows(l, cold)) {
+                u.push_back((unsigned long long) (l.rh_tab + cold));
+                u.push_back(0ull);
+            }
+            if (store_lent == 1 && store && store->covers(l.il) && l.n_main < l.n_slots) {
+                if (old_slot >= l.n_main) (void) store->set_protect(l.il, cold, false);
+                if (new_slot >= l.n_main) (void) store->set_protect(l.il, e, true);
+            }
+            ++st.swaps;
+            ++sp_lands;
+            if (need_put) {
+                l.swap_pending = true;
+                l.sw_in = -1;
+                ++sw_inflight;
+                ++sp_land_puts;
+                Swap sw;
+                sw.layer = l.il;
+                sw.in = -1;
+                sw.out = cold;
+                sw.ram = -1;
+                sw.ready = true;
+                sw.win = win_now.load(std::memory_order_relaxed);
+                sw.put_only = true;
+                {
+                    std::lock_guard<std::mutex> lk(sw_mu);
+                    sw_queue.push_back(sw);
+                }
+                queued_put = true;
+            }
+        }
+        if (queued_put) sw_cv.notify_all();
+    }
     void cache_tick(int T) {
         tick_begin();
         rc_tick();
+        if (ln_land_spare) spare_land_tick();
         hr_tick(T);   // (DS4_HELPER_RECENT: before the swaps, whose queue takes this window's CPU-lane hits)
         swap_tick(T);
         tick_flush();
@@ -15591,6 +15723,12 @@ struct Model::Impl {
         }
         for (const Swap& sw : ready) {
             Layer& l = L[(size_t) sw.layer];
+            if (sw.put_only) {
+                l.swap_pending = false;
+                l.sw_in = -1;
+                --sw_inflight;
+                continue;
+            }
             if (discard_failed_cache_swap(sw.ready, l.swap_pending, l.sw_in, sw_inflight)) {
                 std::fprintf(stderr, "ds4 cache: layer %d expert %d: failed move discarded; active experts unchanged\n",
                              l.il, sw.in);
@@ -21004,6 +21142,17 @@ struct Model::Impl {
             }
         }
         if (m != 0) {
+            int sp_cand[kPicks];
+            int n_sp = 0;
+            if (ln_land_spare && ln_land) {
+                for (int j = 0; j < n; ++j) {
+                    if (!((m >> j) & 1u)) continue;
+                    const int e = picks[(size_t) j].first;
+                    const unsigned long long hp = (nh > 0 && !ln_force.empty()) ? find_hit(e) : 0ull;
+                    if (hp == 0ull) sp_cand[n_sp++] = e;
+                }
+            }
+            const int sp_best = n_sp > 0 ? pick_spare_land(l, sp_cand, n_sp) : -1;
             std::vector<std::pair<int, int>> keep;
             for (int j = 0; j < (int) picks.size(); ++j) {
                 if (j < n && ((m >> j) & 1u)) {
@@ -21021,7 +21170,7 @@ struct Model::Impl {
                     } else {
                         slot[ns] = i;
                         ex[ns++] = e;
-                        dst[i] = land_dst(l, se[i], i, seq, ids, 1);
+                        dst[i] = land_dst(l, se[i], i, seq, ids, 1, sp_best);
                     }
                 } else {
                     ip_note_expert(l, picks[(size_t) j].first);   // (the CPU lane computes it in place: note its pages)
@@ -21048,14 +21197,60 @@ struct Model::Impl {
             ln_job.t_cpu = 0;
         }
     }
+    // (DS4_LAND_SPARE) single-pass max-heat selector over fresh demand-streamed (non-ahead_hit, non-skip_mask)
+    // candidates for a layer with rc_n == 0; returns the hottest candidate beating the swap threshold, else -1.
+    int pick_spare_land(const Layer& l, const int* cand, int nc) const {
+        if (!ln_land || !ln_land_spare || nc <= 0 || !o.expert_cache || cache_ths.empty() || l.mtp || l.nm != 1 ||
+            l.dev != head_dev || l.lay.fmt != gg::kFmtMXFP4 || copy_mode || !l.ram.empty() || l.rc_n != 0 ||
+            l.spare_vram < 0 || l.spare_vram >= l.pv_n || l.swap_pending || l.sp_land >= 0 || lent ||
+            lend_held.load(std::memory_order_acquire) || ln_zc_nowait || l.dev < 0 ||
+            (size_t) l.dev >= ln_dev.size() || ln_dev[(size_t) l.dev].direct || (int) l.heat.size() < l.n_exp)
+            return -1;
+        float cold_h = 0.0f;
+        bool have_cold = false;
+        for (int e = 0; e < l.n_exp; ++e) {
+            if (l.slot[(size_t) e] >= 0) {
+                const float h = l.heat[(size_t) e];
+                if (!have_cold || h < cold_h) {
+                    cold_h = h;
+                    have_cold = true;
+                }
+            }
+        }
+        if (!have_cold) return -1;
+        const float thresh = cold_h * c_margin + c_bonus;
+        int best = -1;
+        for (int i = 0; i < nc; ++i) {
+            const int e = cand[i];
+            if (e < 0 || e >= l.n_exp || l.slot[(size_t) e] >= 0 || e == l.sw_in || helper_owned(l, e) ||
+                (l.hr_n > 0 && hr_filling(l, e)))
+                continue;
+            const float h = l.heat[(size_t) e];
+            if (h > thresh && (best < 0 || h > l.heat[(size_t) best])) best = e;
+        }
+        return best;
+    }
     // (DS4_LAND, on by default where a layer has recent slots) a streamed expert's landing: the least recently used of
     // its layer's recent slots that this request does not route to (its expert's table entry still points there until
     // the window ends) and no fill or other landing holds - the device pulls the expert there instead of a staging slot,
     // and the tick after the window maps it: the bytes the link carried stay in VRAM, no second copy (rc_tick).  0: none
-    unsigned long long land_dst(Layer& l, int e, int q, unsigned seq, const int (*ids)[kPicks], int T) {
+    unsigned long long land_dst(Layer& l, int e, int q, unsigned seq, const int (*ids)[kPicks], int T,
+                                int sp_best = -1) {
         // A pending swap already owns this expert's destination. Landing it too would leave two owners and
         // publish two different vram_tab[e] values in one unordered tab_set batch.
-        if (!ln_land || l.rc_n == 0 || l.nm != 1 || e == l.sw_in) return 0ull;
+        if (!ln_land || l.nm != 1 || e == l.sw_in) return 0ull;
+        if (l.rc_n == 0) {
+            if (sp_best >= 0 && e == sp_best && ln_land_spare && !l.mtp && l.dev == head_dev &&
+                l.lay.fmt == gg::kFmtMXFP4 && l.spare_vram >= 0 && l.spare_vram < l.pv_n && !l.swap_pending &&
+                l.sp_land < 0 && !lent && !lend_held.load(std::memory_order_acquire) && q >= 0 && q < pcie::kSlots &&
+                l.dev >= 0 && (size_t) l.dev < ln_dev.size() && !ln_dev[(size_t) l.dev].direct && !ln_zc_nowait) {
+                l.sp_land = e;
+                l.sp_lseq = seq;
+                l.sp_lq = q;
+                return (unsigned long long) sat(l, l, l.spare_vram, unit(l));
+            }
+            return 0ull;
+        }
         if (lend_held.load(std::memory_order_relaxed)) return 0ull;   // (a prompt's room kept: its recent slots too)
         int v = -1;
         for (int i = 0; i < l.rc_n; ++i) {
@@ -21216,12 +21411,19 @@ struct Model::Impl {
                 skip_mask |= 1u << h;
                 dst[h] = landed[h].dev_ptr;
             }
+            int sp_best = -1;
+            if (ns > 0 && ln_land_spare && ln_land) {
+                int sp_cand[pcie::kSlots];
+                const int n_sp = std::min(ns, pcie::kSlots);
+                for (int r = 0; r < n_sp; ++r) sp_cand[r] = ex[(size_t) r].second;
+                sp_best = pick_spare_land(l, sp_cand, n_sp);
+            }
             for (int r = 0; r < ns; ++r) {
                 const int q = n_land + r;
                 slot[r] = q;
                 se[q] = exq[r] = ex[(size_t) r].second;
                 lt.mask |= 1u << q;
-                dst[q] = land_dst(l, se[q], q, seq, ids, T);
+                dst[q] = land_dst(l, se[q], q, seq, ids, T, sp_best);
             }
         }
         lane_publish(P, seq, D, lt.mask, &l, se, went, dst, skip_mask);
@@ -26524,6 +26726,7 @@ struct Model::Impl {
         if (x3 || rc) copy_flush.store(true, std::memory_order_release);   // (the drains wait on held swaps and fills)
         lane_ahead_drain();
         cache_drain();
+        for (Layer& l : L) l.sp_land = -1;
         if (ln_one || ln_land || x3 || rc) rc_drain(x3 || rc);   // (none: v1.1.27's path, no wait)
         bool tp = false;   // (DS4_TP_BORROW: a group's layer keeps the fewest of its members' slots - from all of them)
         for (const auto& cp : chunks) tp = tp || (cp != nullptr && cp->tp_lend);
