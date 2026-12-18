@@ -9466,16 +9466,11 @@ struct Model::Impl {
                     jli.push_back(li);
                     joint_ph[li] = std::move(ph);
                 }
-                static const bool place_spare = [] {
-                    const char* v = ds4_env("DS4_PLACE_SPARE");
-                    return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
-                }();
                 place::JointCfg jcfg;
                 jcfg.t_trunk = 3.0;
                 jcfg.t_mtp = 4.2;
                 jcfg.trunk_floor = 4;
                 jcfg.need_with_ring = (double) borrow_tail_want(di);
-                jcfg.reserve_spare = o.expert_cache && place_spare;
                 std::vector<int> js;
                 if (place::joint_queue(jq, jbudget, jcfg, js)) {
                     int t_slots = 0, m_slots = 0, t_min = 1 << 30, t_max = 0;
@@ -9496,10 +9491,10 @@ struct Model::Impl {
                     const double tail_b = place::joint_tail_bytes(jq, js);
                     std::fprintf(stderr,
                                  "ds4: joint placement: group %zu %.2f GB -> trunk %d slots (%d-%d/L), mtp %d [%s] "
-                                 "(stream=%d w=%.2f spare=%d), var_tail %.2f / %.2f GB\n",
+                                 "(stream=%d w=%.2f), var_tail %.2f / %.2f GB\n",
                                  gi, jbudget / 1e9, t_slots, t_min == (1 << 30) ? 0 : t_min, t_max, m_slots,
-                                 m_vec.empty() ? "-" : m_vec.c_str(), mtp_str ? 1 : 0, mtp_w,
-                                 jcfg.reserve_spare ? 1 : 0, tail_b / 1e9, jcfg.need_with_ring / 1e9);
+                                 m_vec.empty() ? "-" : m_vec.c_str(), mtp_str ? 1 : 0, mtp_w, tail_b / 1e9,
+                                 jcfg.need_with_ring / 1e9);
                     budget = jbudget;
                     joint_done = true;
                 } else {
