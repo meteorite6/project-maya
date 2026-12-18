@@ -9466,11 +9466,16 @@ struct Model::Impl {
                     jli.push_back(li);
                     joint_ph[li] = std::move(ph);
                 }
+                static const bool place_spare = [] {
+                    const char* v = ds4_env("DS4_PLACE_SPARE");
+                    return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+                }();
                 place::JointCfg jcfg;
                 jcfg.t_trunk = 3.0;
                 jcfg.t_mtp = 4.2;
                 jcfg.trunk_floor = 4;
                 jcfg.need_with_ring = (double) borrow_tail_want(di);
+                jcfg.reserve_spare = o.expert_cache && place_spare;
                 std::vector<int> js;
                 if (place::joint_queue(jq, jbudget, jcfg, js)) {
                     int t_slots = 0, m_slots = 0, t_min = 1 << 30, t_max = 0;
@@ -9491,10 +9496,10 @@ struct Model::Impl {
                     const double tail_b = place::joint_tail_bytes(jq, js);
                     std::fprintf(stderr,
                                  "ds4: joint placement: group %zu %.2f GB -> trunk %d slots (%d-%d/L), mtp %d [%s] "
-                                 "(stream=%d w=%.2f), var_tail %.2f / %.2f GB\n",
+                                 "(stream=%d w=%.2f spare=%d), var_tail %.2f / %.2f GB\n",
                                  gi, jbudget / 1e9, t_slots, t_min == (1 << 30) ? 0 : t_min, t_max, m_slots,
-                                 m_vec.empty() ? "-" : m_vec.c_str(), mtp_str ? 1 : 0, mtp_w, tail_b / 1e9,
-                                 jcfg.need_with_ring / 1e9);
+                                 m_vec.empty() ? "-" : m_vec.c_str(), mtp_str ? 1 : 0, mtp_w,
+                                 jcfg.reserve_spare ? 1 : 0, tail_b / 1e9, jcfg.need_with_ring / 1e9);
                     budget = jbudget;
                     joint_done = true;
                 } else {
@@ -21042,7 +21047,8 @@ struct Model::Impl {
         int nh = 0;
         const bool ahead_on = !D.direct && lane_ahead_active(C.dev);
         const bool probe_ok = ahead_on && !picks.empty() &&
-                              (!ln_force.empty() || (!tok_ab_off.load(std::memory_order_relaxed) && C.ab[0].verdict >= 0));
+                              (!ln_force.empty() ||
+                               (!tok_ab_off.load(std::memory_order_relaxed) && (ln_zc || C.ab[0].verdict >= 0)));
         if (probe_ok) {
             nh = lane_ahead_probe(C.dev, l.il, hits, pcie::kAheadMax);
             ln_ahead_probes.fetch_add(1, std::memory_order_relaxed);
@@ -21120,20 +21126,29 @@ struct Model::Impl {
                             }
                         }
                     }
+                    static const int lane_ab_mode = [] {
+                        const char* v = ds4_env("DS4_LANE_AB");
+                        return v == nullptr || v[0] == '\0' ? -1 : (std::atoi(v) != 0 ? 1 : 0);
+                    }();
+                    const bool zc_ab = lane_ab_mode > 0;
                     LaneAB& A = C.ab[0];
-                    if (m != 0 && (A.verdict < 0 || tok_ab_off))
+                    if (m != 0 && (tok_ab_off || (zc_ab && A.verdict < 0)))
                         m = 0;
-                    else if (m != 0 && cold == 0 && n_land == 0 && A.verdict == 0 && !ln_no_done.load()) {
+                    else if (zc_ab && m != 0 && cold == 0 && n_land == 0 && A.verdict == 0 && !ln_no_done.load()) {
                         lt.ab = 0;
                         lt.ab_split = (A.flip ^= 1) != 0;
                         if (!lt.ab_split) m = 0;
                     }
                 } else {
+                    static const int lane_ab_mode_else = [] {
+                        const char* v = ds4_env("DS4_LANE_AB");
+                        return v == nullptr || v[0] == '\0' ? -1 : (std::atoi(v) != 0 ? 1 : 0);
+                    }();
                     m = pcie::split(C.cost, n, cold, D.slots);
                     LaneAB& A = C.ab[cold != 0 ? 1 : 0];
-                    if (m != 0 && (A.verdict < 0 || tok_ab_off))   // (tok_ab_off: the whole-step check's turn, or its verdict)
+                    if (m != 0 && (tok_ab_off || (lane_ab_mode_else != 0 && A.verdict < 0)))   // (tok_ab_off: the whole-step check's turn, or its verdict)
                         m = 0;
-                    else if (m != 0 && n_land == 0 && A.verdict == 0 && !ln_no_done.load()) {   // (the check: turn by turn)
+                    else if (lane_ab_mode_else != 0 && m != 0 && n_land == 0 && A.verdict == 0 && !ln_no_done.load()) {   // (the check: turn by turn)
                         lt.ab = cold != 0 ? 1 : 0;
                         lt.ab_split = (A.flip ^= 1) != 0;
                         if (!lt.ab_split) m = 0;
@@ -21515,11 +21530,11 @@ struct Model::Impl {
                                            // read by serve_lane's thread)
     double tok_ab_t0 = 0;
     bool tok_ab_active() const {
-        static const bool on = [] {
+        static const int mode = [] {
             const char* v = std::getenv("DS4_STREAM_TOKEN_AB");
-            return v == nullptr || std::atoi(v) != 0;
+            return v == nullptr || v[0] == '\0' ? -1 : (std::atoi(v) != 0 ? 1 : 0);
         }();
-        if (!on || !ln_force.empty() || tok_ab.verdict > 0) return false;
+        if (mode == 0 || (mode < 0 && ln_zc) || !ln_force.empty() || tok_ab.verdict > 0) return false;
         for (const LaneCls& C : ln_cls)
             if (C.stream) return true;
         return false;
